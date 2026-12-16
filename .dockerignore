@@ -1,0 +1,31 @@
+# 构建上下文（build context）只放"代码 + 依赖清单"。
+#
+# 4.7 GB 的模型权重不走这里：docker/Dockerfile 用命名构建上下文 `models` 接收，
+# 构建脚本直接把本仓库的 data/models 作为该上下文传进去（COPY 进镜像，不下载也不复制两份）。
+
+# 本机运行数据 / 缓存 / 虚拟环境
+.venv/
+.cache/
+.tmp/
+data/
+exports/
+backups/
+reports/
+*.log
+*.readaloud/
+
+# 模型暂存目录（否则会被当普通上下文再传一遍，白等 4.7 GB）
+docker/build-context/
+
+# 非运行必需
+.git/
+.gitignore
+.idea/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.DS_Store
+PLAN.md
+docs/
+tests/outside/*.readaloud/
+tests/__pycache__/

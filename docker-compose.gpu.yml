@@ -1,0 +1,18 @@
+# docker-compose.gpu.yml —— 给容器请求 NVIDIA GPU（Windows + WSL2 / Linux）
+#
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#
+# 前置条件：
+#   - 宿主机 nvidia-smi 正常（本机 RTX 5070 Ti / 驱动 617.42）
+#   - Docker Desktop 用的是 WSL2 后端（Settings → General → Use the WSL 2 based engine）
+#   - Docker Desktop ≥ 4.28 才默认带 nvidia runtime；老版本需要装 NVIDIA Container Toolkit
+# macOS 不要用这个文件：Docker Desktop for Mac 没有 NVIDIA 直通。
+services:
+  novel-tts:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

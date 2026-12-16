@@ -1,0 +1,12 @@
+# docker-compose.models-mount.yml —— 模型不进镜像，运行时把本地 data/models 只读挂进来
+#
+# 什么时候用：镜像想小一点/重建想快一点，而模型本来就在宿主机 data/models。
+# 构建时用 `-Models mount`（Windows）/ `--models mount`（mac），运行脚本会自动带上本文件。
+#
+#   docker compose -f docker-compose.yml -f docker-compose.models-mount.yml up -d
+#
+# 注意：挂载会遮住镜像里的 /app/data/models（copy 模式下那里面是同一份权重，遮住也没关系）。
+services:
+  novel-tts:
+    volumes:
+      - ./data/models:/app/data/models:ro

@@ -1,0 +1,62 @@
+# docker-compose.yml —— novel-tts 的通用定义（不含 GPU 设备请求）
+#
+# 平台入口（推荐，两个脚本会自动拼好 -f 组合）：
+#   Windows : .\scripts\docker_build.ps1  然后  .\scripts\docker_run.ps1
+#   macOS   : ./scripts/docker_build_mac.sh  然后  ./scripts/docker_run_mac.sh
+#
+# 手工等价命令：
+#   Windows/Linux（有 NVIDIA GPU）:
+#     docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#   macOS（Docker Desktop 没有 NVIDIA/Metal 直通，只能 CPU）:
+#     docker compose -f docker-compose.yml up -d
+#
+# 变量都能用 .env 覆盖（见 .env.example），不写就用下面的默认值。
+
+name: novel-tts
+
+services:
+  novel-tts:
+    image: ${NOVEL_TTS_IMAGE:-novel-tts:local}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      # 模型本地已有 → 直接把 data/models 当命名构建上下文 COPY 进镜像（不下载、不产生临时副本）；
+      # mount 模式则用只含占位文件的目录，运行时再挂载。构建脚本会设置这个变量。
+      additional_contexts:
+        models: ${NOVEL_TTS_MODELS_CONTEXT:-./docker/build-context/models}
+      args:
+        TORCH_VERSION: ${TORCH_VERSION:-2.13.0}
+        TORCHAUDIO_VERSION: ${TORCHAUDIO_VERSION:-2.11.0}
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu130}
+        BASE_INDEX_URL: ${BASE_INDEX_URL:-https://pypi.org/simple}
+        WITH_ENGINE: ${WITH_ENGINE:-1}
+    container_name: ${NOVEL_TTS_CONTAINER:-novel-tts}
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "${NOVEL_TTS_HOST_PORT:-8787}:${NOVEL_TTS_PORT:-8787}"
+    environment:
+      NOVEL_TTS_HOST: 0.0.0.0
+      NOVEL_TTS_PORT: ${NOVEL_TTS_PORT:-8787}
+      NOVEL_TTS_ENGINE: ${NOVEL_TTS_ENGINE:-auto}
+      # 按显存自动选参的最快组合（和 scripts/fast.ps1 一致：16 GB 卡 = 批 12 / 16000 帧）
+      NOVEL_TTS_BATCH_SIZE: ${NOVEL_TTS_BATCH_SIZE:-12}
+      NOVEL_TTS_GPU_GRAPH: ${NOVEL_TTS_GPU_GRAPH:-1}
+      NOVEL_TTS_GRAPH_MAX_FRAMES: ${NOVEL_TTS_GRAPH_MAX_FRAMES:-16000}
+      NOVEL_TTS_WARMUP_SYNTH: ${NOVEL_TTS_WARMUP_SYNTH:-1}
+      NOVEL_TTS_NO_GC: ${NOVEL_TTS_NO_GC:-1}
+      TZ: ${TZ:-Asia/Shanghai}
+    # CUDA 的 decode 循环 + codec 对共享内存有需求，默认 64 MB 偏小
+    shm_size: ${NOVEL_TTS_SHM:-4gb}
+    volumes:
+      # 只挂"会被写"的目录；模型在镜像里（copy 模式），或由 docker-compose.models-mount.yml 挂
+      - ./data/voices:/app/data/voices
+      - ./data/readaloud:/app/data/readaloud
+      - ./data/cache:/app/data/cache
+      - ./data/db:/app/data/db
+      - ./data/dict:/app/data/dict
+      - ./data/logs:/app/data/logs
+      - ./data/novels:/app/data/novels
+      # 示例小说；预生成会写 <书名>.readaloud/ 到旁边，所以要可写
+      - ./tests/outside:/app/tests/outside
+      - ./exports:/app/exports
