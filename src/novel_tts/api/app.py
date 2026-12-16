@@ -1,0 +1,96 @@
+"""FastAPI 应用装配。"""
+
+from __future__ import annotations
+
+import threading
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from .. import __version__
+from ..config import settings
+from ..engines import default_engine_name, get_engine
+from ..platform import paths
+from ..services import voices as voice_service
+from . import reader, speech, studio, system, voices
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    paths.ensure_dirs()
+    paths.assert_no_c_paths()
+    voice_service.ensure_seed()
+    voice_service.sync_presets()
+    engine_name = default_engine_name()
+    if engine_name in {"qwen3tts", "mlx"}:
+        # 后台预加载模型，避免第一次试听再等
+        threading.Thread(target=lambda name=engine_name: get_engine(name).warmup(), daemon=True).start()
+    yield
+
+
+app = FastAPI(
+    title="novel-tts",
+    version=__version__,
+    description="本地中文小说朗读服务：录音色 / 随机音色 / 朗读",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    # "null" = 直接用 file:// 打开本地页面时浏览器发的 Origin；局域网 IP 走 regex。
+    allow_origins=[f"http://127.0.0.1:{settings.port}", f"http://localhost:{settings.port}", "null"],
+    allow_origin_regex=(
+        r"^https?://(127\.0\.0\.1|localhost|\[::1\]"
+        r"|192\.168\.\d{1,3}\.\d{1,3}"
+        r"|10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+        r"|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(:\d+)?$|^null$"
+    ),
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=[
+        "x-tts-engine",
+        "x-tts-voice",
+        "x-tts-cache",
+        "x-tts-duration",
+        "x-tts-elapsed-ms",
+        "x-tts-timing",
+        "x-audio-sample-rate",
+        "x-audio-channels",
+        "x-audio-format",
+        "x-ai-generated",
+    ],
+)
+
+
+@app.middleware("http")
+async def _no_cache_web_assets(request, call_next):
+    """页面与静态 JS/CSS 每次刷新都重新校验，避免浏览器拿旧脚本导致新控件不显示。"""
+    response = await call_next(request)
+    path = request.url.path
+    if path in {"/", "/index.html"} or path.startswith("/static/"):
+        response.headers["cache-control"] = "no-store"
+    return response
+
+
+app.include_router(speech.router)
+app.include_router(voices.router)
+app.include_router(studio.router)
+app.include_router(reader.router)
+app.include_router(system.router)
+
+_web = paths.web_dir()
+if _web.exists():
+    app.mount("/static", StaticFiles(directory=str(_web)), name="static")
+
+@app.get("/", include_in_schema=False)
+def index() -> FileResponse:
+    return FileResponse(_web / "index.html")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon() -> Response:
+    return Response(status_code=204)

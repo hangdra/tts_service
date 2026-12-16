@@ -1,0 +1,3163 @@
+"""整本书朗读预生成：书级登记 → 句级分块 → 章级状态 → 可续跑任务。
+
+设计要点
+- **书在服务端有源文件时，读音数据直接存到小说同级目录**（`<书名>.readaloud/`），
+  换机器/备份/清理都跟着小说走；浏览器拖进来的文件没有真实路径，退回
+  `data/readaloud/<book_id>/`。
+- **同一本书、同一章可以存多套 AI 音色朗读数据**：每套 = 一个"音色版本"
+  （`voice_id + speed`），落在 `<书名>.readaloud/voices/<variant_id>/`，
+  各自有 `chapters/`（块音频 + 时间轴）与 `job.json`。`voices.json` 记录
+  版本清单和默认版本，`book.json` 只存"书 + 章节文本"，多套音色共用。
+  旧版本没有 `voices/` 层级的 `chapters/` 会在第一次访问时原地迁移成默认版本，
+  不重合成、不丢进度。
+- 粒度是"块"（chunk）：每块默认 10 句。块小，第一块更快生成出来，用户能边生成边听；
+  中断后重跑只补缺的块，所以"这次没生成完，下次接着生成"是天然支持的。
+- 一本书同一时刻只跑一个任务；全局只允许一个生成任务（GPU 引擎内部本来也是串行）。
+- 状态查询只读小 JSON，不碰音频文件内容；页面每 2 秒轮询一次也很轻。
+- **需求端下载**：`export_zip()` 把一个音色版本打成自包含 zip（音频 + 逐块时间轴 +
+  `manifest.json` + 页面可识别的 `index.json`），可按章节子集、指定转码格式导出。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import threading
+import time
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from ..config import settings
+from ..platform import audio, paths
+from . import estimate as estimate_service
+from . import identity
+from . import synth as synth_service
+from . import voices as voice_service
+
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
+_VARIANT_RE = re.compile(r"^[A-Za-z0-9_-]{2,96}$")
+_NOVEL_EXTS = {".txt", ".text", ".md"}
+_MAX_SENTENCES_PER_REQUEST = 20000
+_MAX_CHARS_PER_REQUEST = 2_000_000
+_VOICES_FILE = "voices.json"
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def validate_id(value: str) -> str:
+    value = (value or "").strip()
+    if not _ID_RE.match(value):
+        raise ValueError("非法 ID（只允许字母/数字/_/-，4~80 位）")
+    return value
+
+
+def validate_variant(value: str) -> str:
+    value = (value or "").strip()
+    if not _VARIANT_RE.match(value):
+        raise ValueError("非法音色版本 ID（只允许字母/数字/_/-，2~96 位）")
+    return value
+
+
+# --------------------------------------------------------------------------- #
+# 本机书架：tests/outside、data/novels，或 NOVEL_TTS_NOVELS_DIR（分号分隔）
+# --------------------------------------------------------------------------- #
+def novel_roots() -> list[Path]:
+    roots: list[Path] = []
+    raw = os.environ.get("NOVEL_TTS_NOVELS_DIR", "")
+    for part in re.split(r"[;\n]", raw):
+        part = part.strip()
+        if not part:
+            continue
+        p = Path(part).expanduser()
+        if p.is_dir():
+            roots.append(p.resolve())
+    for default in (paths.PROJECT_ROOT / "tests" / "outside", paths.data_dir() / "novels"):
+        if default.is_dir():
+            resolved = default.resolve()
+            if resolved not in roots:
+                roots.append(resolved)
+    return roots
+
+
+def _novel_id(path: Path) -> str:
+    return "nv_" + hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:12]
+
+
+def list_novels(limit: int = 200) -> list[dict]:
+    items: list[dict] = []
+    seen: set[str] = set()
+    for root in novel_roots():
+        try:
+            files = sorted(root.rglob("*"))
+        except OSError:
+            continue
+        for p in files:
+            if len(items) >= limit:
+                break
+            try:
+                if not p.is_file() or p.suffix.lower() not in _NOVEL_EXTS:
+                    continue
+                if ".readaloud" in p.parts or p.name.startswith("."):
+                    continue
+                stat = p.stat()
+            except OSError:
+                continue
+            key = str(p)
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(
+                {
+                    "id": _novel_id(p),
+                    "name": p.stem,
+                    "file": p.name,
+                    "size": stat.st_size,
+                    "modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(
+                        timespec="seconds"
+                    ),
+                    "path": str(p),
+                }
+            )
+    items.sort(key=lambda item: item["modified"], reverse=True)
+    return items
+
+
+def resolve_novel(novel_id: str) -> Path:
+    novel_id = (novel_id or "").strip()
+    for item in list_novels(limit=2000):
+        if item["id"] == novel_id:
+            return Path(item["path"])
+    raise FileNotFoundError(f"书架里没有这本小说: {novel_id}")
+
+
+def decode_text_bytes(data: bytes) -> str:
+    """按 BOM → UTF-8 → GB18030 的顺序猜编码，尽量不丢字。"""
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data[3:].decode("utf-8", errors="replace")
+    if data.startswith(b"\xff\xfe"):
+        return data[2:].decode("utf-16-le", errors="replace")
+    if data.startswith(b"\xfe\xff"):
+        return data[2:].decode("utf-16-be", errors="replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return data.decode("gb18030")
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="replace")
+
+
+def read_novel(novel_id: str) -> dict:
+    path = resolve_novel(novel_id)
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise FileNotFoundError(f"读取失败: {exc}") from exc
+    return {
+        "id": _novel_id(path),
+        "name": path.stem,
+        "file": path.name,
+        "path": str(path),
+        "size": len(raw),
+        "text": decode_text_bytes(raw),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 目录与索引
+# --------------------------------------------------------------------------- #
+def _root() -> Path:
+    return paths.readaloud_dir()
+
+
+def _index_file() -> Path:
+    return _root() / "books.json"
+
+
+_INDEX_LOCK = threading.RLock()
+_INDEX: dict[str, Any] | None = None
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _load_index() -> dict:
+    global _INDEX
+    with _INDEX_LOCK:
+        if _INDEX is None:
+            data: dict = {"books": {}}
+            fp = _index_file()
+            if fp.exists():
+                try:
+                    data = json.loads(fp.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    data = {"books": {}}
+            if not isinstance(data, dict) or not isinstance(data.get("books"), dict):
+                data = {"books": {}}
+            _INDEX = data
+        return _INDEX
+
+
+def _save_index() -> None:
+    with _INDEX_LOCK:
+        _atomic_write_json(_index_file(), _load_index())
+
+
+def _storage_dir_for(book_id: str, source_path: Path | None) -> Path:
+    if source_path is not None:
+        # 小说同级目录：F:\...\昆仑_short.txt → F:\...\昆仑_short.readaloud
+        base = Path(str(source_path.with_suffix(""))) if source_path.suffix else source_path
+        return base.parent / (base.name + ".readaloud")
+    return _root() / book_id
+
+
+def locate(book_id: str) -> Path | None:
+    try:
+        book_id = validate_id(book_id)
+    except ValueError:
+        return None
+    entry = _load_index()["books"].get(book_id)
+    if not entry:
+        return None
+    raw = Path(str(entry.get("dir") or ""))
+    if not raw.name:
+        return None
+    if not raw.is_absolute():
+        raw = _root() / raw
+    return raw
+
+
+def _register_index(book_id: str, directory: Path, name: str) -> None:
+    with _INDEX_LOCK:
+        idx = _load_index()
+        idx["books"][book_id] = {
+            "dir": str(directory),
+            "name": name,
+            "updated_at": now_iso(),
+        }
+        _save_index()
+
+
+_BOOK_LOCK = threading.RLock()
+_BOOK_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
+
+
+def _read_book(book_id: str) -> dict | None:
+    directory = locate(book_id)
+    if directory is None:
+        return None
+    fp = directory / "book.json"
+    try:
+        stat = fp.stat()
+    except OSError:
+        return None
+    sig = (stat.st_mtime_ns, stat.st_size)
+    with _BOOK_LOCK:
+        cached = _BOOK_CACHE.get(book_id)
+        if cached and cached[0] == sig:
+            return cached[1]
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    with _BOOK_LOCK:
+        _BOOK_CACHE[book_id] = (sig, data)
+    return data
+
+
+def _write_book(book_id: str, meta: dict) -> None:
+    directory = locate(book_id)
+    if directory is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    meta["updated_at"] = now_iso()
+    _atomic_write_json(directory / "book.json", meta)
+    entry = _load_index()["books"].get(book_id)
+    if entry:
+        entry["name"] = meta.get("name") or entry.get("name") or ""
+        entry["updated_at"] = meta["updated_at"]
+        _save_index()
+
+
+# --------------------------------------------------------------------------- #
+# 内容指纹：电子书 / 章节 / 句子三级 md5（消费端按 md5 关联语料，见 identity.py）
+# --------------------------------------------------------------------------- #
+_SOURCE_DIGEST_LOCK = threading.RLock()
+_SOURCE_DIGESTS: dict[str, tuple[tuple[int, int], dict]] = {}
+
+
+def _source_digests(path: Path) -> dict | None:
+    """源文件 → {file_md5, text_md5, size}，按 (mtime, size) 缓存。"""
+    try:
+        path = Path(path)
+        stat = path.stat()
+    except OSError:
+        return None
+    key = str(path)
+    sig = (stat.st_mtime_ns, stat.st_size)
+    with _SOURCE_DIGEST_LOCK:
+        cached = _SOURCE_DIGESTS.get(key)
+        if cached and cached[0] == sig:
+            return cached[1]
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    data = {
+        "file_md5": hashlib.md5(raw).hexdigest(),
+        "text_md5": identity.text_md5(identity.normalize_text(decode_text_bytes(raw))),
+        "size": int(stat.st_size),
+    }
+    with _SOURCE_DIGEST_LOCK:
+        _SOURCE_DIGESTS[key] = (sig, data)
+    return data
+
+
+def _apply_identity(meta: dict, source_path: Path | None = None) -> bool:
+    """把三级 md5 写进 meta（章节 md5 在章节对象上，书 md5 在书级字段）。"""
+    changed = False
+    chapters = meta.get("chapters") or {}
+    for item in chapters.values():
+        if not isinstance(item, dict):
+            continue
+        md5 = identity.chapter_md5(item.get("sentences") or [])
+        if item.get("md5") != md5:
+            item["md5"] = md5
+            changed = True
+    book = identity.book_md5(chapters)
+    if meta.get("md5") != book:
+        meta["md5"] = book
+        changed = True
+    if meta.get("md5_algo") != identity.MD5_ALGO or int(meta.get("md5_version") or 0) != identity.MD5_VERSION:
+        meta["md5_algo"] = identity.MD5_ALGO
+        meta["md5_version"] = identity.MD5_VERSION
+        changed = True
+    if source_path is not None:
+        digests = _source_digests(source_path)
+        if digests:
+            for field, value in (
+                ("file_md5", digests["file_md5"]),
+                ("text_md5", digests["text_md5"]),
+                ("file_size", digests["size"]),
+            ):
+                if meta.get(field) != value:
+                    meta[field] = value
+                    changed = True
+    return changed
+
+
+def _ensure_identity(book_id: str, meta: dict | None = None) -> dict:
+    """旧数据第一次被读时补算 md5（只写一次 book.json）。"""
+    meta = meta if meta is not None else _read_book(book_id)
+    if not meta:
+        return {}
+    chapters = meta.get("chapters") or {}
+    complete = (
+        bool(meta.get("md5"))
+        and int(meta.get("md5_version") or 0) == identity.MD5_VERSION
+        and all(isinstance(item, dict) and item.get("md5") for item in chapters.values())
+    )
+    source = meta.get("source") or {}
+    raw_path = str(source.get("path") or "")
+    source_path = Path(raw_path) if raw_path and Path(raw_path).is_file() else None
+    need_source = source_path is not None and not (meta.get("file_md5") and meta.get("text_md5"))
+    if complete and not need_source:
+        return meta
+    if _apply_identity(meta, source_path):
+        try:
+            _write_book(book_id, meta)
+        except OSError:
+            pass
+    return meta
+
+
+# --------------------------------------------------------------------------- #
+# 音色版本（variant）：同一本书、同一章可以有多套不同音色的朗读数据
+# --------------------------------------------------------------------------- #
+def variant_id_for(voice_id: str, speed: float = 1.0) -> str:
+    """音色 + 语速 → 版本 ID，例如 `v_20261214_b805-s0100`（1.0x）。
+
+    同一个音色同一语速永远落到同一个目录：重跑只补缺块，不会生成第二套重复数据。
+    """
+    voice_id = (voice_id or "").strip() or "default"
+    try:
+        speed = float(speed)
+    except (TypeError, ValueError):
+        speed = 1.0
+    speed = min(4.0, max(0.25, speed))
+    tag = f"{int(round(speed * 100)):04d}"
+    raw = f"{voice_id}-s{tag}"
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "-", raw).strip("-_")
+    return (safe or "default")[:80]
+
+
+def _variant_meta(
+    voice_id: str,
+    voice_name: str,
+    speed: float,
+    engine: str = "",
+    chunk_sentences: int | None = None,
+    created_at: str = "",
+    updated_at: str = "",
+) -> dict:
+    vid = variant_id_for(voice_id, speed)
+    return {
+        "variant_id": vid,
+        "voice_id": (voice_id or "").strip(),
+        "voice_name": (voice_name or "").strip(),
+        "speed": float(speed or 1.0),
+        "engine": (engine or "").strip(),
+        "chunk_sentences": int(chunk_sentences or _chunk_sentences_default()),
+        # 每写一块 +1：派生统计（章/字节/时长）按它失效，比 mtime/秒级时间戳可靠。
+        "revision": 0,
+        "created_at": created_at or now_iso(),
+        "updated_at": updated_at or now_iso(),
+        "storage": f"voices/{vid}",
+    }
+
+
+_VOICES_LOCK = threading.RLock()
+_VOICES_CACHE: dict[str, tuple[tuple[int, int] | None, dict]] = {}
+
+
+def _voices_file(directory: Path) -> Path:
+    return directory / _VOICES_FILE
+
+
+def _empty_voices() -> dict:
+    return {"version": 2, "default": "", "voices": {}, "updated_at": now_iso()}
+
+
+def _migrate_legacy(book_id: str, directory: Path) -> dict:
+    """旧版 `chapters/`（没有音色层级）→ `voices/<variant>/chapters/`。
+
+    第一次访问时原地 rename，数据量再大也是 O(1)；`job.json` 一起搬进版本目录，
+    断点续跑进度不丢。已经存在 `voices/` 子目录但缺 `voices.json` 的（手工拷贝）
+    也会被认领成版本。
+    """
+    data = _empty_voices()
+    voices_dir = directory / "voices"
+    entries: dict[str, dict] = {}
+
+    legacy_chapters = directory / "chapters"
+    if legacy_chapters.is_dir():
+        book = _read_book(book_id) or {}
+        voice_id = str(book.get("voice_id") or "").strip() or "legacy"
+        voice_name = str(book.get("voice_name") or "").strip()
+        try:
+            speed = float(book.get("speed") or 1.0)
+        except (TypeError, ValueError):
+            speed = 1.0
+        entry = _variant_meta(
+            voice_id,
+            voice_name,
+            speed,
+            engine=str(book.get("engine") or ""),
+            chunk_sentences=int(book.get("chunk_sentences") or _chunk_sentences_default()),
+            created_at=str(book.get("created_at") or ""),
+        )
+        vid = entry["variant_id"]
+        target = voices_dir / vid
+        target.mkdir(parents=True, exist_ok=True)
+        if not (target / "chapters").exists():
+            os.replace(legacy_chapters, target / "chapters")
+        else:
+            # 极端情况：目标已存在，逐个搬，绝不删已有数据
+            for item in legacy_chapters.iterdir():
+                dest = target / "chapters" / item.name
+                if not dest.exists():
+                    os.replace(item, dest)
+            shutil.rmtree(legacy_chapters, ignore_errors=True)
+        legacy_job = directory / "job.json"
+        if legacy_job.exists() and not (target / "job.json").exists():
+            try:
+                os.replace(legacy_job, target / "job.json")
+                # 旧任务文件没有 variant_id：补上，页面按版本查任务才对得上
+                raw_job = json.loads((target / "job.json").read_text(encoding="utf-8"))
+                if isinstance(raw_job, dict) and not raw_job.get("variant_id"):
+                    raw_job["variant_id"] = vid
+                    _atomic_write_json(target / "job.json", raw_job)
+            except OSError:
+                pass
+            except (ValueError, TypeError):
+                pass
+        entries[vid] = entry
+
+    if voices_dir.is_dir():
+        for child in sorted(voices_dir.iterdir()):
+            if not child.is_dir() or child.name in entries:
+                continue
+            if not (child / "chapters").is_dir():
+                continue
+            meta: dict = {}
+            try:
+                raw = json.loads((child / "meta.json").read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    meta = raw
+            except (OSError, ValueError):
+                meta = {}
+            entries[child.name] = _variant_meta(
+                str(meta.get("voice_id") or "legacy"),
+                str(meta.get("voice_name") or ""),
+                float(meta.get("speed") or 1.0),
+                engine=str(meta.get("engine") or ""),
+                chunk_sentences=int(meta.get("chunk_sentences") or 0),
+                created_at=str(meta.get("created_at") or ""),
+                updated_at=str(meta.get("updated_at") or ""),
+            )
+            entries[child.name]["variant_id"] = child.name
+
+    data["voices"] = entries
+    if entries:
+        # 默认版本 = 最近更新的那套
+        data["default"] = max(entries, key=lambda k: str(entries[k].get("updated_at") or ""))
+        try:
+            _atomic_write_json(_voices_file(directory), data)
+        except OSError:
+            pass
+    return data
+
+
+def _load_voices(book_id: str) -> dict:
+    with _VOICES_LOCK:
+        directory = locate(book_id)
+        if directory is None:
+            return _empty_voices()
+        fp = _voices_file(directory)
+        try:
+            stat = fp.stat()
+            sig: tuple[int, int] | None = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            sig = None
+        cached = _VOICES_CACHE.get(book_id)
+        if cached and cached[0] == sig:
+            return cached[1]
+        data: dict | None = None
+        if sig is not None:
+            try:
+                raw = json.loads(fp.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("voices"), dict):
+                    data = raw
+            except (OSError, ValueError):
+                data = None
+        if data is None:
+            data = _migrate_legacy(book_id, directory)
+            try:
+                stat = fp.stat()
+                sig = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                sig = None
+        data.setdefault("version", 2)
+        data.setdefault("default", "")
+        data.setdefault("voices", {})
+        _VOICES_CACHE[book_id] = (sig, data)
+        return data
+
+
+def _save_voices(book_id: str, data: dict) -> None:
+    with _VOICES_LOCK:
+        directory = locate(book_id)
+        if directory is None:
+            return
+        data["updated_at"] = now_iso()
+        _atomic_write_json(_voices_file(directory), data)
+        _VOICES_CACHE.pop(book_id, None)
+
+
+def _touch_variant(book_id: str, variant: str, **updates: Any) -> None:
+    """更新版本条目（主要为了把 updated_at 推新，让派生统计缓存失效）。"""
+    with _VOICES_LOCK:
+        data = _load_voices(book_id)
+        entry = (data.get("voices") or {}).get(variant)
+        if entry is None:
+            return
+        entry.update(updates)
+        entry["revision"] = int(entry.get("revision") or 0) + 1
+        entry["updated_at"] = now_iso()
+        _save_voices(book_id, data)
+
+
+def resolve_variant(book_id: str, ref: str | None = None, data: dict | None = None) -> str:
+    """把外部传的版本/音色引用收敛成版本 ID；没有数据时返回空串。
+
+    接受：版本 ID（`v_...-s0100`）、`voice_id`、音色名、`preset:音色名`、空（默认版本）。
+    """
+    data = data if data is not None else _load_voices(book_id)
+    entries: dict[str, dict] = data.get("voices") or {}
+    ref = (ref or "").strip()
+    if ref:
+        if ref in entries:
+            return ref
+        wanted = ref
+        if ref.startswith("preset:"):
+            wanted = ref.split(":", 1)[1].strip()
+        matches = [
+            key
+            for key, entry in entries.items()
+            if entry.get("voice_id") == wanted or entry.get("voice_name") == wanted
+        ]
+        if not matches:
+            raise ValueError(f"这本书还没有这个音色的朗读数据: {ref}")
+        matches.sort(
+            key=lambda key: (
+                str(entries[key].get("updated_at") or ""),
+                float(entries[key].get("speed") or 1.0),
+            ),
+            reverse=True,
+        )
+        return matches[0]
+    default = str(data.get("default") or "")
+    if default in entries:
+        return default
+    if entries:
+        return max(entries, key=lambda key: str(entries[key].get("updated_at") or ""))
+    return ""
+
+
+def _variant_dir(book_id: str, variant: str) -> Path:
+    directory = locate(book_id)
+    if directory is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    return directory / "voices" / validate_variant(variant)
+
+
+def variant_entry(book_id: str, variant: str) -> dict:
+    data = _load_voices(book_id)
+    entry = (data.get("voices") or {}).get(variant)
+    if entry is None:
+        raise FileNotFoundError(f"没有这个音色版本: {variant}")
+    return entry
+
+
+def _entry_chunk_sentences(entry: dict, meta: dict | None = None) -> int:
+    try:
+        value = int(entry.get("chunk_sentences") or 0)
+    except (TypeError, ValueError):
+        value = 0
+    if value <= 0 and meta is not None:
+        try:
+            value = int(meta.get("chunk_sentences") or 0)
+        except (TypeError, ValueError):
+            value = 0
+    return value or _chunk_sentences_default()
+
+
+# --------------------------------------------------------------------------- #
+# 章节 / 块 文件
+# --------------------------------------------------------------------------- #
+def _chunk_sentences_default() -> int:
+    try:
+        value = int(os.environ.get("NOVEL_TTS_READER_CHUNK_SENTENCES", "10"))
+    except ValueError:
+        value = 10
+    return max(1, min(100, value))
+
+
+def chunk_sentences_default() -> int:
+    """每块几句（环境变量 NOVEL_TTS_READER_CHUNK_SENTENCES，默认 10）。"""
+    return _chunk_sentences_default()
+
+
+def _hash_sentences(sentences: list[str]) -> str:
+    return hashlib.sha1("\n".join(sentences).encode("utf-8")).hexdigest()[:16]
+
+
+def _chunk_count(sentence_count: int, chunk_sentences: int) -> int:
+    if sentence_count <= 0:
+        return 0
+    return int(math.ceil(sentence_count / max(1, chunk_sentences)))
+
+
+def _chapters_dir(book_id: str, variant: str) -> Path:
+    return _variant_dir(book_id, variant) / "chapters"
+
+
+_READER_SETTINGS_FILE = "settings.json"
+_READER_SETTINGS_LOCK = threading.RLock()
+_READER_SETTINGS_CACHE: tuple[tuple[int, int], dict] | None = None
+
+
+def _reader_settings_path() -> Path:
+    return _root() / _READER_SETTINGS_FILE
+
+
+def _reader_settings_file() -> dict:
+    """读 `data/readaloud/settings.json`（页面写入的生成设置，环境变量仍可兜底）。"""
+    global _READER_SETTINGS_CACHE
+    fp = _reader_settings_path()
+    try:
+        stat = fp.stat()
+        sig = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return {}
+    with _READER_SETTINGS_LOCK:
+        if _READER_SETTINGS_CACHE and _READER_SETTINGS_CACHE[0] == sig:
+            return dict(_READER_SETTINGS_CACHE[1])
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        _READER_SETTINGS_CACHE = (sig, data)
+        return dict(data)
+
+
+def _env_reader_profile() -> dict:
+    """环境变量兜底：NOVEL_TTS_READER_FORMAT / NOVEL_TTS_READER_BITRATE。"""
+    raw_fmt = (os.environ.get("NOVEL_TTS_READER_FORMAT") or "").strip()
+    raw_bitrate = (os.environ.get("NOVEL_TTS_READER_BITRATE") or "").strip()
+    fmt = raw_fmt or None
+    bitrate: int | None = None
+    if raw_bitrate:
+        try:
+            bitrate = max(0, int(raw_bitrate))
+        except ValueError:
+            bitrate = None
+    try:
+        return audio.resolve_profile(fmt, bitrate, default=audio.DEFAULT_READER_PROFILE)
+    except ValueError:
+        return audio.resolve_profile(profile_id=audio.DEFAULT_READER_PROFILE)
+
+
+def reader_profile() -> dict:
+    """当前生效的朗读数据生成类型（页面设置 > 环境变量 > 默认 Opus 24k）。"""
+    stored = _reader_settings_file()
+    profile_id = str(stored.get("profile") or "").strip()
+    if profile_id:
+        found = audio.reader_profile(profile_id)
+        if found is not None:
+            return found
+    if stored.get("format") or stored.get("bitrate") is not None:
+        try:
+            return audio.resolve_profile(
+                str(stored.get("format") or ""),
+                stored.get("bitrate"),
+                default=audio.DEFAULT_READER_PROFILE,
+            )
+        except ValueError:
+            pass
+    return _env_reader_profile()
+
+
+def reader_settings() -> dict:
+    """当前生成设置 + 来源，给页面确认「选了哪种类型」用。"""
+    stored = _reader_settings_file()
+    profile = reader_profile()
+    source = "settings" if stored.get("profile") or stored.get("format") else (
+        "env" if os.environ.get("NOVEL_TTS_READER_FORMAT") or os.environ.get("NOVEL_TTS_READER_BITRATE") else "default"
+    )
+    return {
+        "profile": profile["id"],
+        "format": profile["format"],
+        "bitrate": int(profile.get("bitrate") or 0),
+        "label": profile["label"],
+        "ext": profile["ext"],
+        "source": source,
+        "updated_at": str(stored.get("updated_at") or ""),
+    }
+
+
+def update_reader_settings(
+    profile_id: str | None = None,
+    fmt: str | None = None,
+    bitrate: int | None = None,
+) -> dict:
+    """保存页面选择的生成类型；之后新合成的块按这个格式/码率落盘。"""
+    global _READER_SETTINGS_CACHE
+    if profile_id:
+        profile = audio.resolve_profile(profile_id=profile_id)
+    elif fmt or bitrate is not None:
+        profile = audio.resolve_profile(fmt, bitrate, default=audio.DEFAULT_READER_PROFILE)
+    else:
+        profile = reader_profile()
+    payload = {
+        "profile": profile["id"],
+        "format": profile["format"],
+        "bitrate": int(profile.get("bitrate") or 0),
+        "updated_at": now_iso(),
+    }
+    with _READER_SETTINGS_LOCK:
+        _atomic_write_json(_reader_settings_path(), payload)
+        _READER_SETTINGS_CACHE = None
+    out = reader_settings()
+    out["updated"] = payload
+    return out
+
+
+def reader_format() -> str:
+    """预生成音频当前生效的落盘格式（默认 opus）。"""
+    return reader_profile()["format"]
+
+
+def reader_bitrate() -> int:
+    """预生成音频当前生效的码率（bps，无损格式为 0）。"""
+    return int(reader_profile().get("bitrate") or 0)
+
+
+def reader_bitrate_for(fmt: str | None = None) -> int:
+    """指定格式的转码码率：当前类型用当前码率，其它类型用该格式默认码率。"""
+    current = reader_profile()
+    if not fmt:
+        return int(current.get("bitrate") or 0)
+    fmt = audio.normalize_format(fmt)
+    if fmt == current["format"]:
+        return int(current.get("bitrate") or 0)
+    return int(audio.DEFAULT_BITRATE.get(fmt, 0) or 0)
+
+
+def _chunk_base(book_id: str, variant: str, chapter: int, chunk: int) -> Path:
+    return _chapters_dir(book_id, variant) / f"{chapter:06d}-{chunk:03d}"
+
+
+def chunk_audio_path(
+    book_id: str, variant: str, chapter: int, chunk: int, fmt: str | None = None
+) -> Path:
+    fmt = audio.normalize_format(fmt or reader_format(), default="opus")
+    base = _chunk_base(book_id, variant, chapter, chunk)
+    return base.with_name(f"{base.name}.{audio.FORMAT_EXT[fmt]}")
+
+
+#: 找旧数据时的扩展名顺序：先新格式，再历史格式。
+_AUDIO_EXT_ORDER = ("ogg", "opus", "mp3", "m4a", "flac", "wav")
+
+
+def find_chunk_audio(book_id: str, variant: str, chapter: int, chunk: int) -> tuple[Path, str] | None:
+    """返回实际存在的块音频及格式（兼容改格式前生成的 .wav 旧数据）。"""
+    base = _chunk_base(book_id, variant, chapter, chunk)
+    for ext in _AUDIO_EXT_ORDER:
+        path = base.with_name(f"{base.name}.{ext}")
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return path, audio.EXT_FORMAT.get(ext, "wav")
+        except OSError:
+            continue
+    return None
+
+
+def chunk_manifest_path(book_id: str, variant: str, chapter: int, chunk: int) -> Path:
+    return _chapters_dir(book_id, variant) / f"{chapter:06d}-{chunk:03d}.json"
+
+
+def chapter_summary_path(book_id: str, variant: str, chapter: int) -> Path:
+    return _chapters_dir(book_id, variant) / f"{chapter:06d}.json"
+
+
+_SUMMARY_LOCK = threading.RLock()
+_SUMMARY_CACHE: dict[tuple[str, str, int], tuple[tuple[int, int], dict]] = {}
+
+
+def _read_summary(book_id: str, variant: str, chapter: int) -> dict | None:
+    try:
+        fp = chapter_summary_path(book_id, variant, chapter)
+        stat = fp.stat()
+    except OSError:
+        return None
+    sig = (stat.st_mtime_ns, stat.st_size)
+    key = (book_id, variant, chapter)
+    with _SUMMARY_LOCK:
+        cached = _SUMMARY_CACHE.get(key)
+        if cached and cached[0] == sig:
+            return cached[1]
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    with _SUMMARY_LOCK:
+        _SUMMARY_CACHE[key] = (sig, data)
+    return data
+
+
+def _write_summary(book_id: str, variant: str, chapter: int, summary: dict) -> None:
+    _atomic_write_json(chapter_summary_path(book_id, variant, chapter), summary)
+
+
+def _valid_chunks(meta_chapter: dict, summary: dict | None) -> dict[int, dict]:
+    """返回"当前文本下确实有效"的块：chapter 文本哈希和块哈希都要对得上。"""
+    if not summary:
+        return {}
+    if summary.get("hash") != meta_chapter.get("hash"):
+        return {}
+    sentences = meta_chapter.get("sentences") or []
+    out: dict[int, dict] = {}
+    for raw_index, item in (summary.get("chunks") or {}).items():
+        try:
+            chunk = int(raw_index)
+            first = int(item.get("first", 0))
+            count = int(item.get("count", 0))
+        except (TypeError, ValueError):
+            continue
+        if count <= 0 or first < 0 or first + count > len(sentences):
+            continue
+        if item.get("hash") != _hash_sentences(sentences[first : first + count]):
+            continue
+        out[chunk] = {
+            "index": chunk,
+            "first": first,
+            "count": count,
+            "duration_ms": int(item.get("duration_ms", 0)),
+            "bytes": int(item.get("bytes", 0)),
+            "updated_at": item.get("updated_at", ""),
+        }
+    return out
+
+
+def _enrich_manifest(manifest: dict, meta_chapter: dict | None = None) -> dict:
+    """旧块 manifest 没有 md5：读的时候按同一套规则补齐（不改磁盘）。"""
+    if not isinstance(manifest, dict):
+        return manifest
+    sentences = (meta_chapter or {}).get("sentences") or []
+    try:
+        first = int(manifest.get("first", 0))
+        count = int(manifest.get("count", 0))
+    except (TypeError, ValueError):
+        first, count = 0, 0
+    if sentences and count > 0:
+        chunk_md5 = identity.chapter_md5(sentences[first : first + count])
+        if not manifest.get("md5"):
+            manifest["md5"] = chunk_md5
+    for seg in manifest.get("segments") or []:
+        if isinstance(seg, dict) and not seg.get("md5"):
+            seg["md5"] = identity.sentence_md5(str(seg.get("text") or ""))
+    return manifest
+
+
+def _chapter_status(
+    book_id: str, variant: str, meta: dict, index: int, meta_chapter: dict
+) -> dict:
+    chunk_sentences = int(meta.get("__chunk_sentences") or _chunk_sentences_default())
+    sentences = meta_chapter.get("sentences") or []
+    total = _chunk_count(len(sentences), chunk_sentences)
+    # 还没有任何音色版本时（刚登记），章节行也要照常返回，只是全部未生成：
+    # 页面靠这份 rows 判断"哪些章已经登记过"，不能因为没数据就空着。
+    summary = _read_summary(book_id, variant, index) if variant else None
+    valid = _valid_chunks(meta_chapter, summary)
+    stale = bool(summary) and summary.get("hash") != meta_chapter.get("hash")
+    done_rows = [item for c, item in valid.items() if c < total]
+    done = len(done_rows)
+    done_chars = 0
+    done_sentences = 0
+    for item in done_rows:
+        first = int(item.get("first", 0))
+        count = int(item.get("count", 0))
+        done_sentences += count
+        done_chars += sum(len(sentence) for sentence in sentences[first : first + count])
+    return {
+        "index": index,
+        "title": meta_chapter.get("title", ""),
+        "md5": meta_chapter.get("md5", ""),
+        "chars": int(meta_chapter.get("chars", 0)),
+        "done_chars": done_chars,
+        "sentences": len(sentences),
+        "done_sentences": done_sentences,
+        "chunks_total": total,
+        "chunks_done": min(done, total),
+        "ready": total > 0 and done >= total,
+        "stale": stale,
+        "duration_ms": sum(item["duration_ms"] for c, item in valid.items() if c < total),
+        "bytes": sum(item["bytes"] for c, item in valid.items() if c < total),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 任务
+# --------------------------------------------------------------------------- #
+_JOBS_LOCK = threading.RLock()
+_JOBS: dict[str, dict] = {}
+_GEN_LOCK = threading.Lock()
+_JOB_FILE = "job.json"
+
+
+def try_acquire_generation_slot() -> bool:
+    """给存储压缩等后台维护任务用：和预生成共用同一把锁，避免同时写块文件。"""
+    return _GEN_LOCK.acquire(blocking=False)
+
+
+def release_generation_slot() -> None:
+    if _GEN_LOCK.locked():
+        try:
+            _GEN_LOCK.release()
+        except RuntimeError:
+            pass
+
+
+def generation_busy() -> bool:
+    with _JOBS_LOCK:
+        if any(j.get("status") == "running" for j in _JOBS.values()):
+            return True
+    return _GEN_LOCK.locked()
+
+
+def _public_job(job: dict) -> dict:
+    out = {k: v for k, v in job.items() if k not in {"stop_event", "stop_requested", "started_at_ts"}}
+    out["running"] = job.get("status") == "running"
+    started = job.get("started_at_ts")
+    if out["running"] and started:
+        elapsed = max(0.0, time.time() - float(started))
+        out["elapsed_sec"] = round(elapsed, 1)
+        done = int(out.get("done") or 0)
+        remaining = max(0, int(out.get("total") or 0) - done)
+        out["eta_sec"] = round(elapsed / done * remaining, 1) if done > 0 else None
+    return out
+
+
+def _job_path(book_id: str, variant: str) -> Path | None:
+    try:
+        return _variant_dir(book_id, variant) / _JOB_FILE
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def _save_job(book_id: str, variant: str, job: dict) -> None:
+    fp = _job_path(book_id, variant)
+    if fp is None:
+        return
+    try:
+        _atomic_write_json(fp, _public_job(job))
+    except OSError:
+        pass
+
+
+def _load_job_file(book_id: str, variant: str) -> dict | None:
+    fp = _job_path(book_id, variant) if variant else None
+    if fp is None:
+        return None
+    if not fp.exists():
+        return None
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and data.get("status") == "running":
+        data["status"] = "interrupted"
+        data["running"] = False
+    return data if isinstance(data, dict) else None
+
+
+def _active_job(book_id: str) -> dict | None:
+    """这本书当前内存里的任务（不区分音色版本），没有则 None。"""
+    with _JOBS_LOCK:
+        job = _JOBS.get(book_id)
+        return _public_job(job) if job is not None else None
+
+
+def job_state(book_id: str, variant: str | None = None) -> dict | None:
+    with _JOBS_LOCK:
+        job = _JOBS.get(book_id)
+        if job is not None:
+            current = str(job.get("variant_id") or "")
+            if variant is None or not variant or current == variant:
+                return _public_job(job)
+    if variant is None:
+        variant = resolve_variant(book_id)
+    if not variant:
+        return None
+    return _load_job_file(book_id, variant)
+
+
+def _stop_event(job: dict) -> threading.Event:
+    event = job.get("stop_event")
+    if event is None:
+        event = threading.Event()
+        job["stop_event"] = event
+    return event
+
+
+def stop_job(book_id: str, variant: str | None = None) -> dict | None:
+    with _JOBS_LOCK:
+        job = _JOBS.get(book_id)
+        if job is None or job.get("status") != "running":
+            if job is not None:
+                return _public_job(job)
+            if variant is None:
+                variant = resolve_variant(book_id)
+            return _load_job_file(book_id, variant) if variant else None
+        _stop_event(job).set()
+        job["stop_requested"] = True
+        job["updated_at"] = now_iso()
+        _save_job(book_id, str(job.get("variant_id") or ""), job)
+        return _public_job(job)
+
+
+def _build_tasks(
+    book_id: str, meta: dict, variant: str, order: list[int], overwrite: bool
+) -> tuple[list[tuple[int, int]], int]:
+    chunk_sentences = int(meta.get("__chunk_sentences") or _chunk_sentences_default())
+    tasks: list[tuple[int, int]] = []
+    skipped = 0
+    for index in order:
+        meta_chapter = (meta.get("chapters") or {}).get(str(index))
+        if not meta_chapter:
+            continue
+        sentences = meta_chapter.get("sentences") or []
+        total = _chunk_count(len(sentences), chunk_sentences)
+        if total == 0:
+            continue
+        if overwrite:
+            for chunk in range(total):
+                tasks.append((index, chunk))
+            continue
+        valid = _valid_chunks(meta_chapter, _read_summary(book_id, variant, index))
+        for chunk in range(total):
+            if chunk in valid:
+                skipped += 1
+            else:
+                tasks.append((index, chunk))
+    return tasks, skipped
+
+
+def _with_chunk_sentences(meta: dict, entry: dict) -> dict:
+    """给任务/查询用的临时视图：把版本自己的分块句数带上，不改 book.json。"""
+    view = dict(meta)
+    view["__chunk_sentences"] = _entry_chunk_sentences(entry, meta)
+    view["__variant_entry"] = entry
+    return view
+
+
+def start_job(
+    book_id: str,
+    chapters: list[int] | None = None,
+    voice_id: str | None = None,
+    speed: float = 1.0,
+    overwrite: bool = False,
+    engine: str | None = None,
+    profile_id: str | None = None,
+    fmt: str | None = None,
+    bitrate: int | None = None,
+) -> dict:
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+
+    if profile_id or fmt or bitrate is not None:
+        output_profile = audio.resolve_profile(fmt, bitrate, profile_id)
+    else:
+        output_profile = reader_profile()
+
+    meta_chapters = meta.get("chapters") or {}
+    if chapters:
+        try:
+            order = [int(i) for i in chapters if str(int(i)) in meta_chapters]
+        except (TypeError, ValueError) as exc:
+            raise ValueError("chapters 必须是整数列表") from exc
+    else:
+        order = sorted(int(i) for i in meta_chapters)
+    if not order:
+        raise ValueError("没有可生成的章节")
+
+    voice = voice_service.resolve(voice_id)  # 找不到音色直接抛 FileNotFoundError
+    engine_name = (engine or voice.engine_hint or "").strip() or None
+    variant = variant_id_for(voice.voice_id, speed)
+
+    with _JOBS_LOCK:
+        running = _JOBS.get(book_id)
+        if running is not None and running.get("status") == "running":
+            out = _public_job(running)
+            out["already_running"] = True
+            return out
+
+        acquired = _GEN_LOCK.acquire(blocking=False)
+        if not acquired:
+            with _JOBS_LOCK:
+                other = next(
+                    (j for j in _JOBS.values() if j.get("status") == "running"), None
+                )
+            raise RuntimeError(
+                f"另一个预生成任务正在运行（{other.get('book_id') if other else '未知'}），先停止它再开始"
+            )
+
+        try:
+            data = _load_voices(book_id)
+            entry = (data.get("voices") or {}).get(variant)
+            if entry is None:
+                entry = _variant_meta(
+                    voice.voice_id,
+                    voice.name,
+                    speed,
+                    engine_name or voice.engine_hint or "",
+                    meta.get("chunk_sentences"),
+                )
+            else:
+                entry["voice_name"] = voice.name
+                if engine_name:
+                    entry["engine"] = engine_name
+            view = _with_chunk_sentences(meta, entry)
+            tasks, skipped = _build_tasks(book_id, view, variant, order, overwrite)
+            job: dict[str, Any] = {
+                "book_id": book_id,
+                "variant_id": variant,
+                "status": "running" if tasks else "done",
+                "voice_id": voice.voice_id,
+                "voice_name": voice.name,
+                "engine": engine_name or "",
+                "speed": float(speed),
+                "overwrite": bool(overwrite),
+                "format": output_profile["format"],
+                "ext": output_profile["ext"],
+                "bitrate": int(output_profile.get("bitrate") or 0),
+                "format_label": output_profile["label"],
+                "order": order,
+                "total": len(tasks),
+                "done": 0,
+                "skipped": skipped,
+                "done_chapters": 0,
+                "total_chapters": len(order),
+                "current": None,
+                "message": "" if tasks else "全部章节都已生成，无需处理",
+                "started_at": now_iso(),
+                "started_at_ts": time.time(),
+                "updated_at": now_iso(),
+                "stop_event": threading.Event(),
+            }
+            _JOBS[book_id] = job
+
+            data.setdefault("voices", {})[variant] = entry
+            data["default"] = variant
+            _save_voices(book_id, data)
+            _variant_dir(book_id, variant).mkdir(parents=True, exist_ok=True)
+
+            meta["voice_id"] = voice.voice_id
+            meta["voice_name"] = voice.name
+            meta["speed"] = float(speed)
+            meta["chunk_sentences"] = int(meta.get("chunk_sentences") or _chunk_sentences_default())
+            try:
+                _write_book(book_id, meta)
+            except OSError:
+                pass
+            _save_job(book_id, variant, job)
+
+            if not tasks:
+                _GEN_LOCK.release()
+                return _public_job(job)
+
+            thread = threading.Thread(
+                target=_run_job,
+                args=(
+                    book_id,
+                    variant,
+                    dict(meta),
+                    tasks,
+                    voice,
+                    float(speed),
+                    engine_name,
+                    int(view.get("__chunk_sentences") or _chunk_sentences_default()),
+                    output_profile,
+                ),
+                name=f"reader-job-{book_id}-{variant}",
+                daemon=True,
+            )
+            thread.start()
+            return _public_job(job)
+        except Exception:
+            current = _JOBS.get(book_id)
+            if current is not None and current.get("status") == "running":
+                current["status"] = "error"
+                current["message"] = "任务启动失败"
+                try:
+                    _save_job(book_id, str(current.get("variant_id") or variant), current)
+                except OSError:
+                    pass
+            _GEN_LOCK.release()
+            raise
+
+
+def _run_job(
+    book_id: str,
+    variant: str,
+    meta: dict,
+    tasks: list[tuple[int, int]],
+    voice,
+    speed: float,
+    engine_name: str | None,
+    chunk_sentences: int,
+    output_profile: dict | None = None,
+) -> None:
+    job = _JOBS.get(book_id) or {}
+    event = _stop_event(job)
+    chunk_sentences = max(1, int(chunk_sentences or _chunk_sentences_default()))
+    output_profile = output_profile or reader_profile()
+    ready_chapters: set[int] = set()
+    try:
+        # 第一次用这个音色（或这个语速/引擎）生成时，先扫历史；没有历史耗时样本
+        # 就执行一次很短的合成评估，后续预估接口和消费者都能立刻拿到较准的系数。
+        try:
+            estimate_service.ensure_calibration(
+                voice,
+                engine_name=engine_name,
+                speed=speed,
+                profile_id=str(output_profile.get("id") or ""),
+                allow_probe=True,
+            )
+        except Exception:  # noqa: BLE001  评估失败不能阻断正常生成
+            pass
+        for chapter, chunk in tasks:
+            if locate(book_id) is None:
+                job["status"] = "stopped"
+                job["message"] = "读音数据目录已删除"
+                break
+            if event.is_set():
+                job["status"] = "stopped"
+                job["message"] = "已停止"
+                break
+            meta_chapter = (meta.get("chapters") or {}).get(str(chapter))
+            if not meta_chapter:
+                continue
+            first = chunk * chunk_sentences
+            sentences = (meta_chapter.get("sentences") or [])[first : first + chunk_sentences]
+            if not sentences:
+                continue
+            job["current"] = {"chapter": chapter, "chunk": chunk, "title": meta_chapter.get("title", "")}
+            job["current_title"] = meta_chapter.get("title", "")
+            job["updated_at"] = now_iso()
+            _save_job(book_id, variant, job)
+
+            result = synth_service.synthesize_sentences(
+                sentences,
+                voice,
+                speed=speed,
+                engine_name=engine_name,
+                sample_rate=settings.sample_rate,
+                # 块文件本身就是持久化结果（带文本哈希校验），默认不再往合成缓存里
+                # 复制一份：同一段音频存两遍，等于把体积直接翻倍。
+                use_cache=settings.reader_use_cache,
+            )
+            manifest = _save_chunk(
+                book_id,
+                variant,
+                meta,
+                chapter,
+                chunk,
+                first,
+                sentences,
+                result,
+                voice,
+                speed,
+                chunk_sentences,
+                output_profile=output_profile,
+            )
+            try:
+                estimate_service.record_manifest(manifest)
+            except Exception:  # noqa: BLE001
+                pass
+            job["done"] = int(job.get("done", 0)) + 1
+            job["last_elapsed_ms"] = result.elapsed_ms
+            job["updated_at"] = now_iso()
+
+            chapter_row = _chapter_status(
+                book_id, variant, _with_chunk_sentences(meta, {"chunk_sentences": chunk_sentences}),
+                chapter, meta_chapter,
+            )
+            if chapter_row["ready"] and chapter not in ready_chapters:
+                ready_chapters.add(chapter)
+                job["done_chapters"] = len(ready_chapters)
+            _save_job(book_id, variant, job)
+        else:
+            job["status"] = "done"
+            job["message"] = "已全部生成"
+    except Exception as exc:  # noqa: BLE001  任务线程不能把异常吞掉，必须报告给页面
+        job["status"] = "error"
+        job["message"] = f"{type(exc).__name__}: {exc}"[:500]
+    finally:
+        job["current"] = None
+        job["updated_at"] = now_iso()
+        job["finished_at"] = now_iso()
+        job.pop("stop_event", None)
+        _save_job(book_id, variant, job)
+        with _JOBS_LOCK:
+            _JOBS[book_id] = job
+        if _GEN_LOCK.locked():
+            try:
+                _GEN_LOCK.release()
+            except RuntimeError:
+                pass
+
+
+def _save_chunk(
+    book_id: str,
+    variant: str,
+    meta: dict,
+    chapter: int,
+    chunk: int,
+    first: int,
+    sentences: list[str],
+    result,
+    voice,
+    speed: float,
+    chunk_sentences: int,
+    output_profile: dict | None = None,
+) -> dict:
+    if locate(book_id) is None:
+        raise FileNotFoundError("读音数据目录已删除")
+    chunk_sentences = max(1, int(chunk_sentences or _chunk_sentences_default()))
+    output_profile = output_profile or reader_profile()
+    fmt = audio.normalize_format(output_profile.get("format") or reader_format())
+    bitrate = int(output_profile.get("bitrate") or 0)
+    path = chunk_audio_path(book_id, variant, chapter, chunk, fmt)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # 同目录临时文件 + 原子替换：中途被杀不会留下半截音频。
+    encode_started = time.perf_counter()
+    audio.save_encoded(path, result.audio, result.sample_rate, fmt, bitrate)
+    encode_ms = int(round((time.perf_counter() - encode_started) * 1000))
+    # 换格式跑完之后，把同一块的其它格式旧文件清掉，避免一份内容占两遍。
+    for other in path.parent.glob(f"{path.stem}.*"):
+        if other != path and other.suffix.lower().lstrip(".") in _AUDIO_EXT_ORDER:
+            try:
+                other.unlink()
+            except OSError:
+                pass
+
+    segments = []
+    for seg in result.segments:
+        segments.append(
+            {
+                "index": first + (seg.index if seg.index >= 0 else 0),
+                "text": seg.text,
+                "md5": identity.sentence_md5(seg.text),
+                "start_ms": seg.start_ms,
+                "duration_ms": seg.duration_ms,
+                "pause_after_ms": seg.pause_after_ms,
+            }
+        )
+    duration_ms = int(round(len(result.audio) / result.sample_rate * 1000)) if result.sample_rate else 0
+    synth_ms = max(0, int(getattr(result, "elapsed_ms", 0) or 0))
+    cached = bool(getattr(result, "cached", False))
+    manifest = {
+        "chapter": chapter,
+        "chunk": chunk,
+        "first": first,
+        "count": len(sentences),
+        # 预估接口按字数算耗时/音频时长/体积；真实块也把真实耗时写进 manifest。
+        "chars": sum(len(sentence) for sentence in sentences),
+        "synth_ms": synth_ms,
+        "encode_ms": encode_ms,
+        "elapsed_ms": synth_ms + encode_ms,
+        "cached": cached,
+        "hash": _hash_sentences(sentences),
+        # 块 md5 = md5("\n".join(块内句子))，与 chapter_md5 同一套规则
+        "md5": identity.chapter_md5(sentences),
+        "duration_ms": duration_ms,
+        "sample_rate": result.sample_rate,
+        "format": fmt,
+        "ext": audio.FORMAT_EXT[fmt],
+        "bitrate": bitrate,
+        "bytes": path.stat().st_size,
+        "engine": result.engine,
+        "variant_id": variant,
+        "voice_id": voice.voice_id,
+        "voice_name": voice.name,
+        "speed": float(speed),
+        "created_at": now_iso(),
+        "segments": segments,
+    }
+    _atomic_write_json(chunk_manifest_path(book_id, variant, chapter, chunk), manifest)
+
+    summary = _read_summary(book_id, variant, chapter) or {}
+    chapter_hash = (meta.get("chapters") or {}).get(str(chapter), {}).get("hash")
+    if not summary or summary.get("hash") != chapter_hash:
+        summary = {
+            "chapter": chapter,
+            "title": (meta.get("chapters") or {}).get(str(chapter), {}).get("title", ""),
+            "hash": chapter_hash,
+            "chunk_sentences": chunk_sentences,
+            "variant_id": variant,
+            "chunks": {},
+        }
+    summary.setdefault("chunks", {})[str(chunk)] = {
+        "first": first,
+        "count": len(sentences),
+        "hash": manifest["hash"],
+        "duration_ms": duration_ms,
+        "bytes": manifest["bytes"],
+        "updated_at": manifest["created_at"],
+    }
+    summary["duration_ms"] = sum(int(v.get("duration_ms", 0)) for v in summary["chunks"].values())
+    summary["bytes"] = sum(int(v.get("bytes", 0)) for v in summary["chunks"].values())
+    summary["updated_at"] = manifest["created_at"]
+    _write_summary(book_id, variant, chapter, summary)
+    _touch_variant(book_id, variant)
+    return manifest
+
+
+# --------------------------------------------------------------------------- #
+# 对外查询
+# --------------------------------------------------------------------------- #
+def _purge_chapter_files(book_id: str, chapter: int) -> None:
+    """文本变了：删掉该章旧块（含索引）——所有音色版本一起删，避免留下对不上号的孤儿音频。"""
+    data = _load_voices(book_id)
+    directory = locate(book_id)
+    chapters_dirs: list[Path] = []
+    if directory is not None:
+        chapters_dirs.append(directory / "chapters")  # 迁移前的旧目录
+        for variant in (data.get("voices") or {}):
+            chapters_dirs.append(directory / "voices" / variant / "chapters")
+    for chapters_dir in chapters_dirs:
+        if chapters_dir.is_dir():
+            for path in chapters_dir.glob(f"{chapter:06d}-*"):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+    for transcode_dir in _all_transcode_dirs(book_id):
+        for path in transcode_dir.glob(f"{chapter:06d}-*"):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+    for variant in (data.get("voices") or {}):
+        with _SUMMARY_LOCK:
+            _SUMMARY_CACHE.pop((book_id, variant, chapter), None)
+        with _SENTENCE_INDEX_LOCK:
+            _SENTENCE_INDEX_CACHE.pop((book_id, variant, chapter), None)
+        with _STATS_LOCK:
+            _STATS_CACHE.pop((book_id, variant), None)
+
+
+def register(
+    book_id: str,
+    name: str,
+    chapters: list[dict],
+    total: int | None = None,
+    source_novel_id: str | None = None,
+) -> dict:
+    book_id = validate_id(book_id)
+    cleaned: list[dict] = []
+    for item in chapters or []:
+        if not isinstance(item, dict):
+            raise ValueError("chapters 项必须是对象")
+        try:
+            index = int(item.get("index", -1))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("chapter.index 必须是整数") from exc
+        if index < 0:
+            raise ValueError("chapter.index 不能小于 0")
+        sentences = []
+        for raw in item.get("sentences") or []:
+            text = str(raw or "").strip()
+            if text:
+                sentences.append(text)
+        cleaned.append(
+            {
+                "index": index,
+                "title": str(item.get("title") or ""),
+                "sentences": sentences,
+            }
+        )
+    if not cleaned:
+        raise ValueError("chapters 不能为空")
+    if sum(len(c["sentences"]) for c in cleaned) > _MAX_SENTENCES_PER_REQUEST:
+        raise ValueError("单次登记的句子过多，请分批发")
+    if sum(sum(len(s) for s in c["sentences"]) for c in cleaned) > _MAX_CHARS_PER_REQUEST:
+        raise ValueError("单次登记的字数过多，请分批发")
+
+    source_path: Path | None = None
+    source_meta: dict | None = None
+    if source_novel_id:
+        source_path = resolve_novel(source_novel_id)
+        source_meta = {
+            "kind": "shelf",
+            "novel_id": source_novel_id,
+            "path": str(source_path),
+            "storage": "sibling",
+        }
+
+    directory = locate(book_id)
+    is_new = directory is None
+    if directory is None:
+        directory = _storage_dir_for(book_id, source_path)
+        _register_index(book_id, directory, name)
+    directory.mkdir(parents=True, exist_ok=True)
+    # 目录刚建好：先把旧版 `chapters/` 迁移成默认音色版本，后面改文本才能一起清。
+    _load_voices(book_id)
+
+    meta = _read_book(book_id)
+    if meta is None:
+        meta = {
+            "id": book_id,
+            "name": name,
+            "total": int(total or 0),
+            "chunk_sentences": _chunk_sentences_default(),
+            "voice_id": "",
+            "voice_name": "",
+            "speed": 1.0,
+            "created_at": now_iso(),
+            "updated_at": now_iso(),
+            "source": source_meta if source_meta else {"kind": "local", "storage": "data"},
+            "chapters": {},
+        }
+    if name:
+        meta["name"] = name
+    if source_meta and not meta.get("source"):
+        meta["source"] = source_meta
+    merged = meta.setdefault("chapters", {})
+    for item in cleaned:
+        sentences = item["sentences"]
+        key = str(item["index"])
+        new_hash = _hash_sentences(sentences)
+        old = merged.get(key)
+        if old and old.get("hash") != new_hash:
+            _purge_chapter_files(book_id, item["index"])
+        merged[key] = {
+            "index": item["index"],
+            "title": item["title"],
+            "sentences": sentences,
+            "chars": sum(len(s) for s in sentences),
+            "hash": new_hash,
+        }
+    meta["total"] = max(int(meta.get("total") or 0), int(total or 0), len(merged))
+    meta["chunk_sentences"] = int(meta.get("chunk_sentences") or _chunk_sentences_default())
+    # 三级内容指纹：写进 book.json，消费端按 md5 关联/去重
+    _apply_identity(meta, source_path)
+    meta["updated_at"] = now_iso()
+    _write_book(book_id, meta)
+    if is_new:
+        _register_index(book_id, directory, meta.get("name") or name)
+    return status(book_id) or {}
+
+
+_STATS_LOCK = threading.RLock()
+_STATS_CACHE: dict[tuple[str, str], tuple[tuple[str, str], dict]] = {}
+
+
+def variant_stats(book_id: str, variant: str, meta: dict | None = None, entry: dict | None = None) -> dict:
+    """一个音色版本的章级状态汇总（带缓存：只有版本/书更新后才重算）。"""
+    meta = meta if meta is not None else (_read_book(book_id) or {})
+    entry = entry if entry is not None else variant_entry(book_id, variant)
+    sig = (
+        str(entry.get("revision") or ""),
+        str(entry.get("chunk_sentences") or ""),
+        str(meta.get("updated_at") or ""),
+    )
+    cache_key = (book_id, variant)
+    with _STATS_LOCK:
+        cached = _STATS_CACHE.get(cache_key)
+        if cached and cached[0] == sig:
+            return cached[1]
+    view = _with_chunk_sentences(meta, entry)
+    rows: list[dict] = []
+    for raw_index in sorted(meta.get("chapters") or {}, key=lambda x: int(x)):
+        meta_chapter = meta["chapters"][raw_index]
+        try:
+            index = int(meta_chapter.get("index", raw_index))
+        except (TypeError, ValueError):
+            continue
+        rows.append(_chapter_status(book_id, variant, view, index, meta_chapter))
+    stats = {
+        "chapters": rows,
+        "total_chapters": len(rows),
+        "done_chapters": sum(1 for row in rows if row["ready"]),
+        "chunks_done": sum(row["chunks_done"] for row in rows),
+        "chunks_total": sum(row["chunks_total"] for row in rows),
+        "bytes": sum(row["bytes"] for row in rows),
+        "duration_ms": sum(row["duration_ms"] for row in rows),
+        "chunk_sentences": int(view.get("__chunk_sentences") or _chunk_sentences_default()),
+    }
+    with _STATS_LOCK:
+        _STATS_CACHE[cache_key] = (sig, stats)
+    return stats
+
+
+def list_variants(book_id: str, meta: dict | None = None, data: dict | None = None) -> list[dict]:
+    """这本书所有音色版本（页面用来"换一套音色试听/下载"）。"""
+    data = data if data is not None else _load_voices(book_id)
+    entries: dict[str, dict] = data.get("voices") or {}
+    if not entries:
+        return []
+    meta = meta if meta is not None else (_read_book(book_id) or {})
+    default = str(data.get("default") or "")
+    out: list[dict] = []
+    for variant, entry in entries.items():
+        stats = variant_stats(book_id, variant, meta, entry)
+        out.append(
+            {
+                "variant_id": variant,
+                "voice_id": entry.get("voice_id", ""),
+                "voice_name": entry.get("voice_name", ""),
+                "speed": float(entry.get("speed") or 1.0),
+                "engine": entry.get("engine", ""),
+                "chunk_sentences": stats["chunk_sentences"],
+                "created_at": entry.get("created_at", ""),
+                "updated_at": entry.get("updated_at", ""),
+                "storage": entry.get("storage", ""),
+                "dir": str(_variant_dir(book_id, variant)) if locate(book_id) else "",
+                "total_chapters": stats["total_chapters"],
+                "done_chapters": stats["done_chapters"],
+                "chunks_done": stats["chunks_done"],
+                "chunks_total": stats["chunks_total"],
+                "bytes": stats["bytes"],
+                "duration_ms": stats["duration_ms"],
+                "ready": stats["total_chapters"] > 0
+                and stats["done_chapters"] >= stats["total_chapters"],
+                "default": variant == default,
+            }
+        )
+    out.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# 按 md5 关联语料：电子书 md5 → 章节 × 音色；章节 md5；句子 md5 匹配
+# --------------------------------------------------------------------------- #
+def _normalize_md5(value: str, field: str = "md5") -> str:
+    value = (value or "").strip().lower()
+    if not identity.is_md5(value):
+        raise ValueError(f"{field} 必须是 32 位十六进制 md5")
+    return value
+
+
+def _book_hits_by_md5(value: str) -> list[tuple[str, dict, str]]:
+    """返回 [(book_id, meta, matched_field)]，跨所有已登记的书。"""
+    hits: list[tuple[str, dict, str]] = []
+    for book_id in list((_load_index().get("books") or {})):
+        meta = _read_book(book_id)
+        if not meta:
+            continue
+        meta = _ensure_identity(book_id, meta)
+        if meta.get("md5") == value:
+            matched = "book_md5"
+        elif meta.get("file_md5") == value:
+            matched = "file_md5"
+        elif meta.get("text_md5") == value:
+            matched = "text_md5"
+        else:
+            continue
+        hits.append((book_id, meta, matched))
+    return hits
+
+
+def _variant_chapter_maps(
+    book_id: str, meta: dict, variants: list[dict]
+) -> dict[str, dict[int, dict]]:
+    data = _load_voices(book_id)
+    out: dict[str, dict[int, dict]] = {}
+    for variant in variants:
+        vid = variant["variant_id"]
+        entry = (data.get("voices") or {}).get(vid) or {}
+        stats = variant_stats(book_id, vid, meta, entry)
+        out[vid] = {int(row["index"]): row for row in stats["chapters"]}
+    return out
+
+
+def _voice_cell(
+    book_id: str,
+    variant: dict,
+    chapter_index: int,
+    row: dict,
+    md5: str,
+) -> dict:
+    vid = variant["variant_id"]
+    base = f"/api/v1/reader/books/{book_id}/chapters/{chapter_index}"
+    return {
+        "book_id": book_id,
+        "variant_id": vid,
+        "voice_id": variant.get("voice_id", ""),
+        "voice_name": variant.get("voice_name", ""),
+        "speed": float(variant.get("speed") or 1.0),
+        "ready": bool(row.get("ready")),
+        "chunks_done": int(row.get("chunks_done") or 0),
+        "chunks_total": int(row.get("chunks_total") or 0),
+        "duration_ms": int(row.get("duration_ms") or 0),
+        "bytes": int(row.get("bytes") or 0),
+        "audio_url": base + "/chunks/{chunk}/audio?voice=" + vid,
+        "manifest_url": base + "/chunks/{chunk}/manifest?voice=" + vid,
+        "export_url": (
+            f"/api/v1/reader/by-md5/{md5}/export?book_id={book_id}"
+            f"&voice={vid}&chapters={chapter_index}"
+        ),
+    }
+
+
+def lookup_book_by_md5(value: str, book_id: str | None = None) -> dict:
+    """电子书 md5（或文件/文本 md5）→ 书信息 + 全部音色版本 + 章节×音色矩阵。"""
+    value = _normalize_md5(value)
+    hits = _book_hits_by_md5(value)
+    if book_id:
+        hits = [hit for hit in hits if hit[0] == book_id]
+    if not hits:
+        raise FileNotFoundError(f"没有匹配这个 md5 的电子书: {value}")
+
+    book_rows: list[dict] = []
+    meta_by_book: dict[str, dict] = {}
+    variants_by_book: dict[str, list[dict]] = {}
+    maps_by_book: dict[str, dict[str, dict[int, dict]]] = {}
+    for bid, meta, _matched in hits:
+        variants = list_variants(bid, meta)
+        meta_by_book[bid] = meta
+        variants_by_book[bid] = variants
+        maps_by_book[bid] = _variant_chapter_maps(bid, meta, variants)
+        total_bytes = sum(int(v.get("bytes") or 0) for v in variants)
+        book_rows.append(
+            {
+                "book_id": bid,
+                "name": meta.get("name", ""),
+                "md5": meta.get("md5", ""),
+                "file_md5": meta.get("file_md5", ""),
+                "text_md5": meta.get("text_md5", ""),
+                "total_chapters": len(meta.get("chapters") or {}),
+                "variants": len(variants),
+                "bytes": total_bytes,
+                "duration_ms": sum(int(v.get("duration_ms") or 0) for v in variants),
+                "updated_at": meta.get("updated_at", ""),
+                "storage_dir": str(locate(bid) or ""),
+            }
+        )
+    # 命中多本书时，把数据量最大的那本当主书（章节顺序与文本一致）
+    book_rows.sort(key=lambda row: (row["bytes"], row["updated_at"]), reverse=True)
+    primary_id = book_rows[0]["book_id"]
+    primary_meta = meta_by_book[primary_id]
+
+    voices: list[dict] = []
+    for book_row in book_rows:
+        bid = book_row["book_id"]
+        for variant in variants_by_book[bid]:
+            voices.append(
+                {
+                    **variant,
+                    "book_id": bid,
+                    "download_url": (
+                        f"/api/v1/reader/by-md5/{value}/export"
+                        f"?book_id={bid}&voice={variant['variant_id']}"
+                    ),
+                }
+            )
+
+    chapters: list[dict] = []
+    for raw_index in sorted(primary_meta.get("chapters") or {}, key=lambda x: int(x)):
+        meta_chapter = primary_meta["chapters"][raw_index]
+        try:
+            index = int(meta_chapter.get("index", raw_index))
+        except (TypeError, ValueError):
+            continue
+        cells: list[dict] = []
+        for book_row in book_rows:
+            bid = book_row["book_id"]
+            for variant in variants_by_book[bid]:
+                row = maps_by_book[bid][variant["variant_id"]].get(index)
+                if not row or int(row.get("chunks_done") or 0) <= 0:
+                    continue  # 这一章这套音色还没有音频
+                cells.append(_voice_cell(bid, variant, index, row, value))
+        chapters.append(
+            {
+                "index": index,
+                "title": meta_chapter.get("title", ""),
+                "md5": meta_chapter.get("md5", ""),
+                "chars": int(meta_chapter.get("chars", 0)),
+                "sentences": len(meta_chapter.get("sentences") or []),
+                "voices": cells,
+            }
+        )
+
+    return {
+        "query": {
+            "md5": value,
+            "book_id": book_id or "",
+            "matched_by": sorted({hit[2] for hit in hits}),
+        },
+        "book": book_rows[0],
+        "books": book_rows,
+        "voices": voices,
+        "chapters": chapters,
+        "total_chapters": len(chapters),
+    }
+
+
+def lookup_chapter_by_md5(value: str, book_id: str | None = None) -> dict:
+    """章节 md5 → 所有含这一章的书 / 音色版本（书 md5 不同也能命中同一章）。"""
+    value = _normalize_md5(value, "chapter_md5")
+    hits: list[dict] = []
+    for bid in list((_load_index().get("books") or {})):
+        if book_id and bid != book_id:
+            continue
+        meta = _read_book(bid)
+        if not meta:
+            continue
+        meta = _ensure_identity(bid, meta)
+        chapters = meta.get("chapters") or {}
+        for raw_index, meta_chapter in chapters.items():
+            if not isinstance(meta_chapter, dict) or meta_chapter.get("md5") != value:
+                continue
+            try:
+                index = int(meta_chapter.get("index", raw_index))
+            except (TypeError, ValueError):
+                index = int(raw_index)
+            variants = list_variants(bid, meta)
+            maps = _variant_chapter_maps(bid, meta, variants)
+            cells: list[dict] = []
+            for variant in variants:
+                row = maps[variant["variant_id"]].get(index)
+                if not row or int(row.get("chunks_done") or 0) <= 0:
+                    continue
+                cells.append(_voice_cell(bid, variant, index, row, value))
+            hits.append(
+                {
+                    "book_id": bid,
+                    "name": meta.get("name", ""),
+                    "book_md5": meta.get("md5", ""),
+                    "file_md5": meta.get("file_md5", ""),
+                    "text_md5": meta.get("text_md5", ""),
+                    "chapter_index": index,
+                    "title": meta_chapter.get("title", ""),
+                    "md5": value,
+                    "chars": int(meta_chapter.get("chars", 0)),
+                    "sentences": len(meta_chapter.get("sentences") or []),
+                    "voices": cells,
+                }
+            )
+    if not hits:
+        raise FileNotFoundError(f"没有匹配这个 md5 的章节: {value}")
+    hits.sort(key=lambda item: len(item["voices"]), reverse=True)
+    return {"query": {"md5": value, "book_id": book_id or ""}, "hits": hits, "count": len(hits)}
+
+
+def _book_chapter_md5_index() -> dict[str, list[tuple[str, int]]]:
+    """全局 章节 md5 → [(book_id, chapter_index)]（消费端一次传很多章节 md5 时用）。"""
+    index: dict[str, list[tuple[str, int]]] = {}
+    for bid in list((_load_index().get("books") or {})):
+        meta = _read_book(bid)
+        if not meta:
+            continue
+        meta = _ensure_identity(bid, meta)
+        for raw_index, meta_chapter in (meta.get("chapters") or {}).items():
+            if not isinstance(meta_chapter, dict):
+                continue
+            md5 = str(meta_chapter.get("md5") or "")
+            if not md5:
+                continue
+            try:
+                chapter_index = int(meta_chapter.get("index", raw_index))
+            except (TypeError, ValueError):
+                try:
+                    chapter_index = int(raw_index)
+                except (TypeError, ValueError):
+                    continue
+            index.setdefault(md5, []).append((bid, chapter_index))
+    return index
+
+
+def lookup_chapters_by_md5s(values: list[str], book_id: str | None = None) -> dict:
+    """批量章节 md5 查询：一次返回每个章节 md5 命中的书/章/音色。
+
+    与逐个调 `lookup_chapter_by_md5` 等价，但只遍历一遍全局索引，
+    消费端（书库 / 阅读器）拿自己的章节 md5 列表就能一次问完。
+    """
+    wanted: list[str] = []
+    seen: set[str] = set()
+    for raw in values or []:
+        md5 = _normalize_md5(raw, "chapter_md5")
+        if md5 not in seen:
+            seen.add(md5)
+            wanted.append(md5)
+    if not wanted:
+        raise ValueError("md5s 不能为空")
+    if len(wanted) > 2000:
+        raise ValueError("单次最多查询 2000 个章节 md5")
+
+    index = _book_chapter_md5_index()
+    wanted_set = set(wanted)
+    grouped: dict[str, set[int]] = {}
+    for md5 in wanted:
+        for bid, chapter_index in index.get(md5, []):
+            if book_id and bid != book_id:
+                continue
+            grouped.setdefault(bid, set()).add(chapter_index)
+
+    hits_by_md5: dict[str, list[dict]] = {}
+    for bid, indexes in grouped.items():
+        meta = _read_book(bid)
+        if not meta:
+            continue
+        meta = _ensure_identity(bid, meta)
+        variants = list_variants(bid, meta)
+        maps = _variant_chapter_maps(bid, meta, variants) if variants else {}
+        for raw_index, meta_chapter in (meta.get("chapters") or {}).items():
+            if not isinstance(meta_chapter, dict):
+                continue
+            hit_md5 = str(meta_chapter.get("md5") or "")
+            if hit_md5 not in wanted_set:
+                continue
+            try:
+                chapter_index = int(meta_chapter.get("index", raw_index))
+            except (TypeError, ValueError):
+                continue
+            if chapter_index not in indexes:
+                continue
+            cells: list[dict] = []
+            for variant in variants:
+                row = maps[variant["variant_id"]].get(chapter_index)
+                if not row or int(row.get("chunks_done") or 0) <= 0:
+                    continue
+                cells.append(_voice_cell(bid, variant, chapter_index, row, hit_md5))
+            hits_by_md5.setdefault(hit_md5, []).append(
+                {
+                    "book_id": bid,
+                    "name": meta.get("name", ""),
+                    "book_md5": meta.get("md5", ""),
+                    "file_md5": meta.get("file_md5", ""),
+                    "text_md5": meta.get("text_md5", ""),
+                    "chapter_index": chapter_index,
+                    "title": meta_chapter.get("title", ""),
+                    "md5": hit_md5,
+                    "chars": int(meta_chapter.get("chars", 0)),
+                    "sentences": len(meta_chapter.get("sentences") or []),
+                    "voices": cells,
+                }
+            )
+    all_hits = [row for md5 in wanted for row in hits_by_md5.get(md5, [])]
+    all_hits.sort(key=lambda item: len(item["voices"]), reverse=True)
+    return {
+        "query": {"md5s": wanted, "book_id": book_id or ""},
+        "requested": len(wanted),
+        "matched": len(hits_by_md5),
+        "count": len(all_hits),
+        "hits": all_hits,
+        "by_md5": hits_by_md5,
+        "missing": [md5 for md5 in wanted if md5 not in hits_by_md5],
+    }
+
+
+def chapters_for_chapter_md5s(book_id: str, values: list[str]) -> dict:
+    """把章节 md5 列表收敛成这本书的章节下标（合成任务按 md5 选章时用）。"""
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    meta = _ensure_identity(book_id, meta)
+    wanted: list[str] = []
+    seen: set[str] = set()
+    for raw in values or []:
+        md5 = _normalize_md5(raw, "chapter_md5")
+        if md5 not in seen:
+            seen.add(md5)
+            wanted.append(md5)
+    if not wanted:
+        raise ValueError("chapter_md5s 不能为空")
+    by_md5: dict[str, int] = {}
+    for raw_index, meta_chapter in (meta.get("chapters") or {}).items():
+        if not isinstance(meta_chapter, dict):
+            continue
+        md5 = str(meta_chapter.get("md5") or "")
+        if md5 not in seen or md5 in by_md5:
+            continue
+        try:
+            by_md5[md5] = int(meta_chapter.get("index", raw_index))
+        except (TypeError, ValueError):
+            continue
+    chapters = sorted(by_md5.values())
+    return {
+        "chapters": chapters,
+        "by_md5": by_md5,
+        "missing": [md5 for md5 in wanted if md5 not in by_md5],
+    }
+
+
+_SENTENCE_INDEX_LOCK = threading.RLock()
+_SENTENCE_INDEX_CACHE: dict[tuple[str, str, int], tuple[tuple[str, int], dict[str, dict]]] = {}
+
+
+def _chapter_sentence_index(book_id: str, meta: dict, variant: str, chapter: int) -> dict[str, dict]:
+    """一章内 句子 md5 → 所在块/时间轴（块 manifest 是唯一事实来源）。"""
+    meta_chapter = (meta.get("chapters") or {}).get(str(chapter))
+    if not meta_chapter:
+        return {}
+    summary = _read_summary(book_id, variant, chapter)
+    if not summary:
+        return {}
+    sig = (str(summary.get("updated_at") or ""), len(summary.get("chunks") or {}))
+    cache_key = (book_id, variant, chapter)
+    with _SENTENCE_INDEX_LOCK:
+        cached = _SENTENCE_INDEX_CACHE.get(cache_key)
+        if cached and cached[0] == sig:
+            return cached[1]
+    out: dict[str, dict] = {}
+    for chunk in sorted(_valid_chunks(meta_chapter, summary)):
+        fp = chunk_manifest_path(book_id, variant, chapter, chunk)
+        try:
+            manifest = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(manifest, dict):
+            continue
+        for seg in manifest.get("segments") or []:
+            if not isinstance(seg, dict):
+                continue
+            text = str(seg.get("text") or "")
+            md5 = str(seg.get("md5") or "") or identity.sentence_md5(text)
+            if md5 in out:
+                continue
+            out[md5] = {
+                "md5": md5,
+                "text": text,
+                "chapter": chapter,
+                "chunk": chunk,
+                "index": int(seg.get("index", 0)),
+                "start_ms": int(seg.get("start_ms", 0)),
+                "duration_ms": int(seg.get("duration_ms", 0)),
+                "audio_url": (
+                    f"/api/v1/reader/books/{book_id}/chapters/{chapter}"
+                    f"/chunks/{chunk}/audio?voice={variant}"
+                ),
+                "manifest_url": (
+                    f"/api/v1/reader/books/{book_id}/chapters/{chapter}"
+                    f"/chunks/{chunk}/manifest?voice={variant}"
+                ),
+            }
+    with _SENTENCE_INDEX_LOCK:
+        _SENTENCE_INDEX_CACHE[cache_key] = (sig, out)
+    return out
+
+
+def match_sentences(
+    book_id: str,
+    voice: str | None = None,
+    texts: list[str] | None = None,
+    md5s: list[str] | None = None,
+    chapters: list[int] | None = None,
+) -> dict:
+    """按句子 md5 在指定的音色版本里找已有音频（chunk 边界不同也能对上）。"""
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    meta = _ensure_identity(book_id, meta)
+    data = _load_voices(book_id)
+    selected = resolve_variant(book_id, voice, data)
+    if not selected:
+        raise FileNotFoundError("这本书还没有任何音色版本的朗读数据")
+    entry = (data.get("voices") or {}).get(selected) or {}
+
+    wanted: list[dict] = []
+    seen: set[str] = set()
+    for text in texts or []:
+        text = str(text or "")
+        md5 = identity.sentence_md5(text)
+        if md5 in seen:
+            continue
+        seen.add(md5)
+        wanted.append({"md5": md5, "text": text})
+    for raw in md5s or []:
+        md5 = _normalize_md5(raw, "sentence_md5")
+        if md5 in seen:
+            continue
+        seen.add(md5)
+        wanted.append({"md5": md5, "text": ""})
+    if not wanted:
+        raise ValueError("sentences / md5s 至少给一个")
+
+    meta_chapters = meta.get("chapters") or {}
+    if chapters:
+        targets = sorted({int(i) for i in chapters if str(int(i)) in meta_chapters})
+    else:
+        targets = sorted(int(i) for i in meta_chapters)
+    remaining = {item["md5"] for item in wanted}
+    found: dict[str, dict] = {}
+    scanned = 0
+    for chapter in targets:
+        if not remaining:
+            break
+        scanned += 1
+        index = _chapter_sentence_index(book_id, meta, selected, chapter)
+        for md5 in list(remaining):
+            hit = index.get(md5)
+            if hit:
+                found[md5] = hit
+                remaining.discard(md5)
+
+    hits = [found[item["md5"]] for item in wanted if item["md5"] in found]
+    missing = [item for item in wanted if item["md5"] not in found]
+    return {
+        "book_id": book_id,
+        "book_md5": meta.get("md5", ""),
+        "variant": {
+            "variant_id": selected,
+            "voice_id": entry.get("voice_id", ""),
+            "voice_name": entry.get("voice_name", ""),
+            "speed": float(entry.get("speed") or 1.0),
+        },
+        "requested": len(wanted),
+        "matched": len(hits),
+        "scanned_chapters": scanned,
+        "hits": hits,
+        "missing": missing,
+    }
+
+
+def chapter_sentence_md5s(
+    book_id: str, chapter: int, variant: str | None = None
+) -> list[dict]:
+    """一章内逐句 md5 + 所在块/时间轴（消费端拿自己的分句结果直接比对）。"""
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    meta = _ensure_identity(book_id, meta)
+    if str(chapter) not in (meta.get("chapters") or {}):
+        raise FileNotFoundError(f"没有第 {chapter} 章")
+    data = _load_voices(book_id)
+    selected = resolve_variant(book_id, variant, data)
+    if not selected:
+        raise FileNotFoundError("这本书还没有任何音色版本的朗读数据")
+    return list(_chapter_sentence_index(book_id, meta, selected, chapter).values())
+
+
+def status(book_id: str, variant: str | None = None) -> dict | None:
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        return None
+    meta = _ensure_identity(book_id, meta)
+    directory = locate(book_id)
+    data = _load_voices(book_id)
+    variants = list_variants(book_id, meta, data)
+    try:
+        selected = resolve_variant(book_id, variant, data)
+    except ValueError:
+        # 版本不存在时按"还没有这个音色"处理，页面会退回默认版本
+        selected = resolve_variant(book_id, None, data)
+    entry = (data.get("voices") or {}).get(selected) or {}
+    # selected 为空（刚登记、还没生成）也照常算 rows：页面靠它判断"哪些章已登记"。
+    stats = variant_stats(book_id, selected, meta, entry)
+    rows = stats["chapters"]
+    return {
+        "book_id": book_id,
+        "name": meta.get("name", ""),
+        "md5": meta.get("md5", ""),
+        "file_md5": meta.get("file_md5", ""),
+        "text_md5": meta.get("text_md5", ""),
+        "md5_version": int(meta.get("md5_version") or 0),
+        "total": int(meta.get("total") or len(rows)),
+        "storage_dir": str(directory) if directory else "",
+        "variant_dir": str(_variant_dir(book_id, selected)) if (directory and selected) else "",
+        "source": meta.get("source"),
+        "chunk_sentences": stats["chunk_sentences"],
+        "variant_id": selected,
+        "default_variant": str(data.get("default") or ""),
+        "voice_id": entry.get("voice_id", "") or meta.get("voice_id", ""),
+        "voice_name": entry.get("voice_name", "") or meta.get("voice_name", ""),
+        "speed": float(entry.get("speed") or meta.get("speed") or 1.0),
+        "voices": variants,
+        "chapters": rows,
+        "total_chapters": len(rows),
+        "done_chapters": sum(1 for row in rows if row["ready"]),
+        "bytes": stats["bytes"],
+        "duration_ms": stats["duration_ms"],
+        "job": job_state(book_id, selected),
+        "active_job": _active_job(book_id),
+        "updated_at": meta.get("updated_at", ""),
+    }
+
+
+def chapter_detail(book_id: str, chapter: int, variant: str | None = None) -> dict:
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    meta = _ensure_identity(book_id, meta)
+    meta_chapter = (meta.get("chapters") or {}).get(str(chapter))
+    if meta_chapter is None:
+        raise FileNotFoundError(f"没有第 {chapter} 章")
+    data = _load_voices(book_id)
+    try:
+        selected = resolve_variant(book_id, variant, data)
+    except ValueError:
+        selected = resolve_variant(book_id, None, data)
+    entry = (data.get("voices") or {}).get(selected) or {}
+    chunk_sentences = _entry_chunk_sentences(entry, meta)
+    sentences = meta_chapter.get("sentences") or []
+    total = _chunk_count(len(sentences), chunk_sentences)
+    valid = _valid_chunks(meta_chapter, _read_summary(book_id, selected, chapter)) if selected else {}
+    chunks = []
+    for chunk in range(total):
+        first = chunk * chunk_sentences
+        count = min(chunk_sentences, len(sentences) - first)
+        item = valid.get(chunk)
+        chunks.append(
+            {
+                "index": chunk,
+                "first": first,
+                "count": count,
+                "ready": item is not None,
+                "duration_ms": item["duration_ms"] if item else 0,
+                "bytes": item["bytes"] if item else 0,
+            }
+        )
+    return {
+        "book_id": book_id,
+        "chapter": chapter,
+        "title": meta_chapter.get("title", ""),
+        "md5": meta_chapter.get("md5", ""),
+        "variant_id": selected,
+        "voice_id": entry.get("voice_id", ""),
+        "voice_name": entry.get("voice_name", ""),
+        "speed": float(entry.get("speed") or 1.0),
+        "sentences": len(sentences),
+        "chunk_sentences": chunk_sentences,
+        "chunks_total": total,
+        "chunks_done": len([c for c in chunks if c["ready"]]),
+        "ready": total > 0 and len([c for c in chunks if c["ready"]]) >= total,
+        "chunks": chunks,
+    }
+
+
+def chapter_manifest(book_id: str, chapter: int, chunk: int, variant: str | None = None) -> dict:
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    meta_chapter = (meta.get("chapters") or {}).get(str(chapter))
+    if meta_chapter is None:
+        raise FileNotFoundError(f"没有第 {chapter} 章")
+    data = _load_voices(book_id)
+    try:
+        selected = resolve_variant(book_id, variant, data)
+    except ValueError:
+        selected = resolve_variant(book_id, None, data)
+    summary = _read_summary(book_id, selected, chapter) if selected else None
+    valid = _valid_chunks(meta_chapter, summary)
+    if chunk not in valid:
+        raise FileNotFoundError("该块尚未生成")
+    fp = chunk_manifest_path(book_id, selected, chapter, chunk)
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise FileNotFoundError("块索引损坏") from exc
+    if not isinstance(data, dict):
+        raise FileNotFoundError("块索引损坏")
+    return _enrich_manifest(data, meta_chapter)
+
+
+def chunk_audio_file(
+    book_id: str, chapter: int, chunk: int, variant: str | None = None
+) -> tuple[Path, str]:
+    """返回 (音频路径, 格式)。格式按磁盘上实际存在的文件判断，兼容旧 .wav。"""
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    meta_chapter = (meta.get("chapters") or {}).get(str(chapter))
+    if meta_chapter is None:
+        raise FileNotFoundError(f"没有第 {chapter} 章")
+    data = _load_voices(book_id)
+    try:
+        selected = resolve_variant(book_id, variant, data)
+    except ValueError:
+        selected = resolve_variant(book_id, None, data)
+    if not selected:
+        raise FileNotFoundError("这本书还没有任何音色版本的朗读数据")
+    if chunk not in _valid_chunks(meta_chapter, _read_summary(book_id, selected, chapter)):
+        raise FileNotFoundError("该块尚未生成")
+    found = find_chunk_audio(book_id, selected, chapter, chunk)
+    if found is None:
+        raise FileNotFoundError("该块的音频文件丢失")
+    return found
+
+
+def transcoded_audio_file(
+    book_id: str, chapter: int, chunk: int, fmt: str, variant: str | None = None
+) -> tuple[Path, str]:
+    """按需转码一份给播不了的客户端（如 Safari 要 m4a）。
+
+    结果缓存在 cache 目录里（按音色版本分目录），比源文件旧就重转；
+    源文件是 opus 时转一遍约 1/150 实时。
+    """
+    fmt = audio.normalize_format(fmt)
+    src, src_fmt = chunk_audio_file(book_id, chapter, chunk, variant)
+    if fmt == src_fmt:
+        return src, src_fmt
+    selected = resolve_variant(book_id, variant)
+    dst = _transcode_dir(book_id, selected) / f"{chapter:06d}-{chunk:03d}.{audio.FORMAT_EXT[fmt]}"
+    try:
+        fresh = dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime
+    except OSError:
+        fresh = False
+    if not fresh:
+        audio.transcode_file(src, dst, fmt, reader_bitrate_for(fmt))
+    return dst, fmt
+
+
+def _transcode_dir(book_id: str, variant: str) -> Path:
+    return paths.cache_dir() / "reader_transcode" / validate_id(book_id) / validate_variant(variant)
+
+
+def _all_transcode_dirs(book_id: str) -> list[Path]:
+    base = paths.cache_dir() / "reader_transcode" / validate_id(book_id)
+    out: list[Path] = []
+    if base.is_dir():
+        out.append(base)  # 旧版缓存：缓存文件直接放在 book_id 下
+        for child in base.iterdir():
+            if child.is_dir():
+                out.append(child)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# 需求端下载：把一个音色版本打成自包含 zip
+# --------------------------------------------------------------------------- #
+def _safe_name(value: str, fallback: str = "novel") -> str:
+    text = re.sub(r"[\\/:*?\"<>|\r\n\t]+", "_", str(value or "")).strip(" ._")
+    return text[:60] or fallback
+
+
+def _cleanup_old_exports(out_dir: Path, max_age_sec: float = 3600.0) -> None:
+    """清掉上次没被取走的导出包（FileResponse 正常结束会自己删）。"""
+    try:
+        entries = list(out_dir.glob("*.zip"))
+    except OSError:
+        return
+    deadline = time.time() - max_age_sec
+    for path in entries:
+        try:
+            if path.stat().st_mtime < deadline:
+                path.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+def _export_chapters(
+    book_id: str,
+    variant: str,
+    meta: dict,
+    indices: list[int],
+    fmt: str | None,
+    include_text: bool,
+) -> tuple[list[dict], list[tuple[Path | bytes, str, int]], dict]:
+    """算出一章一章的导出清单，以及 (源文件, zip 内路径, 压缩方式) 列表。"""
+    chapters: list[dict] = []
+    files: list[tuple[Path | bytes, str, int]] = []
+    totals = {"chapters": 0, "chunks": 0, "duration_ms": 0, "bytes": 0}
+    for index in indices:
+        meta_chapter = (meta.get("chapters") or {}).get(str(index))
+        if not meta_chapter:
+            continue
+        summary = _read_summary(book_id, variant, index)
+        valid = _valid_chunks(meta_chapter, summary)
+        sentences = meta_chapter.get("sentences") or []
+        chapter_row = {
+            "index": index,
+            "title": meta_chapter.get("title", ""),
+            "md5": meta_chapter.get("md5", ""),
+            "chars": int(meta_chapter.get("chars", 0)),
+            "sentences": len(sentences),
+            "ready": False,
+            "duration_ms": 0,
+            "bytes": 0,
+            "chunks": [],
+        }
+        if include_text:
+            chapter_row["text"] = "\n".join(sentences)
+        for chunk in sorted(valid):
+            item = valid[chunk]
+            found = find_chunk_audio(book_id, variant, index, chunk)
+            if found is None:
+                continue
+            src, src_fmt = found
+            use_fmt = src_fmt
+            audio_path = src
+            if fmt and fmt != src_fmt:
+                use_fmt = fmt
+                audio_path = _transcode_dir(book_id, variant) / (
+                    f"{index:06d}-{chunk:03d}.{audio.FORMAT_EXT[fmt]}"
+                )
+                try:
+                    fresh = audio_path.exists() and audio_path.stat().st_mtime >= src.stat().st_mtime
+                except OSError:
+                    fresh = False
+                if not fresh:
+                    audio.transcode_file(src, audio_path, fmt, reader_bitrate_for(fmt))
+            arc_audio = (
+                f"chapters/{index:06d}-{chunk:03d}.{audio.FORMAT_EXT[use_fmt]}"
+            )
+            arc_manifest = f"chapters/{index:06d}-{chunk:03d}.json"
+            files.append((audio_path, arc_audio, zipfile.ZIP_STORED))
+            # 逐块 JSON 里有逐句时间轴，消费者按句对齐/做字幕都靠它，始终导出。
+            manifest_path = chunk_manifest_path(book_id, variant, index, chunk)
+            try:
+                raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw_manifest = None
+            if isinstance(raw_manifest, dict):
+                files.append(
+                    (
+                        json.dumps(
+                            _enrich_manifest(raw_manifest, meta_chapter),
+                            ensure_ascii=False,
+                            indent=1,
+                        ).encode("utf-8"),
+                        arc_manifest,
+                        zipfile.ZIP_DEFLATED,
+                    )
+                )
+            chapter_row["chunks"].append(
+                {
+                    "index": chunk,
+                    "md5": identity.chapter_md5(
+                        sentences[item["first"] : item["first"] + item["count"]]
+                    ),
+                    "first": item["first"],
+                    "count": item["count"],
+                    "duration_ms": item["duration_ms"],
+                    "bytes": item["bytes"],
+                    "format": use_fmt,
+                    "file": arc_audio,
+                    "manifest": arc_manifest,
+                }
+            )
+            chapter_row["duration_ms"] += item["duration_ms"]
+            chapter_row["bytes"] += item["bytes"]
+        chapter_row["ready"] = bool(chapter_row["chunks"])
+        totals["chapters"] += 1
+        totals["chunks"] += len(chapter_row["chunks"])
+        totals["duration_ms"] += chapter_row["duration_ms"]
+        totals["bytes"] += chapter_row["bytes"]
+        chapters.append(chapter_row)
+    return chapters, files, totals
+
+
+def export_zip(
+    book_id: str,
+    variant: str | None = None,
+    chapters: list[int] | None = None,
+    fmt: str | None = None,
+    include_text: bool = True,
+    chapter_md5s: list[str] | None = None,
+) -> tuple[Path, str]:
+    """按"音色版本 + 章节子集"导出 zip，返回 (zip 路径, 建议文件名)。
+
+    目录结构（解压即是一份可被阅读器"读本地目录"直接打开的数据）：
+        <书名>.readaloud/index.json          页面用的本地索引
+        <书名>.readaloud/manifest.json       需求端用的完整清单（音色/时长/逐句时间轴）
+        <书名>.readaloud/book.json           书的正文 + 三级 md5（消费端可复算校验）
+        <书名>.readaloud/README.txt
+        <书名>.readaloud/chapters/000001-000.ogg
+        <书名>.readaloud/chapters/000001-000.json
+    """
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    meta = _ensure_identity(book_id, meta)
+    data = _load_voices(book_id)
+    selected = resolve_variant(book_id, variant, data)
+    if not selected:
+        raise FileNotFoundError("这本书还没有任何音色版本的朗读数据")
+    entry = (data.get("voices") or {}).get(selected) or {}
+    fmt_norm = audio.normalize_format(fmt) if fmt else None
+
+    meta_chapters = meta.get("chapters") or {}
+    if chapter_md5s:
+        wanted = {str(item or "").strip().lower() for item in chapter_md5s}
+        indices = sorted(
+            int(raw)
+            for raw, item in meta_chapters.items()
+            if isinstance(item, dict) and str(item.get("md5") or "").lower() in wanted
+        )
+    elif chapters:
+        indices = sorted({int(i) for i in chapters if str(int(i)) in meta_chapters})
+    else:
+        indices = sorted(int(i) for i in meta_chapters)
+    if not indices:
+        raise ValueError("没有可导出的章节")
+
+    stem = _safe_name(meta.get("name") or book_id)
+    voice_part = _safe_name(entry.get("voice_name") or entry.get("voice_id") or "voice")
+    speed = float(entry.get("speed") or 1.0)
+    now = datetime.now()
+    # 毫秒级后缀：同一秒内两个请求导出同一版本时不会撞同一个临时文件
+    stamp = now.strftime("%Y%m%d-%H%M%S") + f"-{now.microsecond // 1000:03d}"
+    filename = f"{stem}-{voice_part}-{speed:g}x-{len(indices)}章-{stamp}.zip"
+    out_dir = paths.tmp_dir() / "exports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_old_exports(out_dir)
+    path = out_dir / _safe_name(filename, "readaloud.zip")
+
+    chapters_rows, files, totals = _export_chapters(
+        book_id, selected, meta, indices, fmt_norm, include_text
+    )
+    if not any(row["chunks"] for row in chapters_rows):
+        raise FileNotFoundError("这些章节还没有生成朗读数据")
+
+    root = f"{stem}.readaloud"
+    exported_at = now_iso()
+    manifest = {
+        "version": 2,
+        "kind": "novel-tts.readaloud",
+        "generator": "novel-tts",
+        "exported_at": exported_at,
+        "book": {
+            "book_id": book_id,
+            "name": meta.get("name", ""),
+            "md5": meta.get("md5", ""),
+            "file_md5": meta.get("file_md5", ""),
+            "text_md5": meta.get("text_md5", ""),
+            "md5_version": int(meta.get("md5_version") or 0),
+            "total_chapters": len(meta_chapters),
+        },
+        "variant": {
+            "variant_id": selected,
+            "voice_id": entry.get("voice_id", ""),
+            "voice_name": entry.get("voice_name", ""),
+            "speed": speed,
+            "engine": entry.get("engine", ""),
+        },
+        "audio": {
+            "format": fmt_norm or reader_format(),
+            "sample_rate": int(settings.sample_rate),
+            "chunk_sentences": _entry_chunk_sentences(entry, meta),
+            "bitrate": int(reader_bitrate_for(fmt_norm or reader_format())),
+        },
+        "text_included": bool(include_text),
+        "chapters": chapters_rows,
+        "totals": totals,
+        "md5_scheme": {
+            "sentence_md5": "md5(utf-8(sentence.strip()))",
+            "chapter_md5": "md5(utf-8('\\n'.join(sentence.strip())))",
+            "book_md5": "md5(utf-8('\\n\\n'.join(chapter_text)))",
+            "text_md5": "md5(utf-8(normalize(full_text)))",
+            "file_md5": "md5(source_file_bytes)",
+        },
+    }
+    index = {
+        "version": 1,
+        "book_id": book_id,
+        "name": meta.get("name", ""),
+        "md5": meta.get("md5", ""),
+        "variant_id": selected,
+        "voice_id": entry.get("voice_id", ""),
+        "voice_name": entry.get("voice_name", ""),
+        "speed": speed,
+        "created_at": exported_at,
+        "chapters": [
+            {
+                "index": row["index"],
+                "title": row["title"],
+                "duration_ms": row["duration_ms"],
+                "bytes": row["bytes"],
+                "chunks": [
+                    {
+                        "index": chunk["index"],
+                        "first": chunk["first"],
+                        "count": chunk["count"],
+                        "duration_ms": chunk["duration_ms"],
+                        "bytes": chunk["bytes"],
+                        "file": chunk["file"],
+                        "manifest": chunk["manifest"],
+                    }
+                    for chunk in row["chunks"]
+                ],
+            }
+            for row in chapters_rows
+        ],
+    }
+    readme = "\n".join(
+        [
+            f"《{meta.get('name', '')}》朗读数据",
+            f"音色：{entry.get('voice_name') or entry.get('voice_id') or '未知'}（{speed:g}x）",
+            f"版本：{selected}",
+            f"电子书 md5：{meta.get('md5', '')}",
+            f"文件 md5：{meta.get('file_md5', '') or '（浏览器导入，无源文件）'}",
+            f"导出时间：{exported_at}",
+            f"章节：{totals['chapters']} 章 / {totals['chunks']} 段",
+            f"时长：{totals['duration_ms'] / 1000:.1f} 秒",
+            f"体积：{totals['bytes'] / 1024 / 1024:.2f} MB",
+            "",
+            "manifest.json：完整清单（音色、逐块时长、逐句时间轴）",
+            "index.json   ：ebook-library 阅读器「读本地目录…」可直接使用",
+            "book.json    ：正文 + 章节/句子 md5，可复算校验",
+            "chapters/    ：块音频 + 逐块 JSON（segments 是逐句时间轴）",
+            "",
+            "本文件由 novel-tts 生成，音频为 AI 合成。",
+        ]
+    )
+
+    book_payload = {
+        "version": 1,
+        "id": book_id,
+        "name": meta.get("name", ""),
+        "md5": meta.get("md5", ""),
+        "file_md5": meta.get("file_md5", ""),
+        "text_md5": meta.get("text_md5", ""),
+        "md5_algo": meta.get("md5_algo", ""),
+        "md5_version": int(meta.get("md5_version") or 0),
+        "total": int(meta.get("total") or 0),
+        "chunk_sentences": int(meta.get("chunk_sentences") or _chunk_sentences_default()),
+        "created_at": meta.get("created_at", ""),
+        "updated_at": meta.get("updated_at", ""),
+        "chapters": {
+            str(raw): {
+                "index": int(item.get("index", raw)),
+                "title": item.get("title", ""),
+                "md5": item.get("md5", ""),
+                "chars": int(item.get("chars", 0)),
+                "sentences": item.get("sentences") or [],
+            }
+            for raw, item in meta_chapters.items()
+            if isinstance(item, dict)
+        },
+    }
+
+    with zipfile.ZipFile(path, "w", allowZip64=True) as zf:
+        for src, arc, mode in files:
+            if isinstance(src, (bytes, bytearray)):
+                zf.writestr(f"{root}/{arc}", bytes(src), compress_type=mode)
+                continue
+            try:
+                zf.write(src, f"{root}/{arc}", compress_type=mode)
+            except OSError:
+                continue
+        zf.writestr(
+            f"{root}/manifest.json",
+            json.dumps(manifest, ensure_ascii=False, indent=1),
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
+        zf.writestr(
+            f"{root}/index.json",
+            json.dumps(index, ensure_ascii=False, indent=1),
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
+        zf.writestr(
+            f"{root}/book.json",
+            json.dumps(book_payload, ensure_ascii=False, indent=1),
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
+        zf.writestr(
+            f"{root}/README.txt",
+            readme,
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
+    return path, filename
+
+
+def delete_variant(book_id: str, variant: str) -> None:
+    """只删一个音色版本，不动其它版本、不动小说文件。"""
+    book_id = validate_id(book_id)
+    variant = validate_variant(variant)
+    data = _load_voices(book_id)
+    if variant not in (data.get("voices") or {}):
+        raise FileNotFoundError(f"没有这个音色版本: {variant}")
+    with _JOBS_LOCK:
+        job = _JOBS.get(book_id)
+        if job is not None and job.get("status") == "running" and job.get("variant_id") == variant:
+            _stop_event(job).set()
+    # 任务线程写完当前块才退出；没退出就删目录，它会把目录重新写回来。
+    deadline = time.time() + 2.5
+    while time.time() < deadline:
+        with _JOBS_LOCK:
+            job = _JOBS.get(book_id)
+            if not job or job.get("status") != "running" or job.get("variant_id") != variant:
+                break
+        time.sleep(0.1)
+    with _JOBS_LOCK:
+        job = _JOBS.get(book_id)
+        if job and job.get("status") == "running" and job.get("variant_id") == variant:
+            raise RuntimeError("该音色版本正在生成，等当前段合成完再删除")
+    shutil.rmtree(_variant_dir(book_id, variant), ignore_errors=True)
+    shutil.rmtree(_transcode_dir(book_id, variant), ignore_errors=True)
+    data = _load_voices(book_id)
+    data.get("voices", {}).pop(variant, None)
+    if str(data.get("default") or "") == variant:
+        remaining = data.get("voices") or {}
+        data["default"] = (
+            max(remaining, key=lambda k: str(remaining[k].get("updated_at") or ""))
+            if remaining
+            else ""
+        )
+    _save_voices(book_id, data)
+    with _SUMMARY_LOCK:
+        for key in [k for k in _SUMMARY_CACHE if k[0] == book_id and k[1] == variant]:
+            _SUMMARY_CACHE.pop(key, None)
+    with _SENTENCE_INDEX_LOCK:
+        for key in [k for k in _SENTENCE_INDEX_CACHE if k[0] == book_id and k[1] == variant]:
+            _SENTENCE_INDEX_CACHE.pop(key, None)
+    with _STATS_LOCK:
+        _STATS_CACHE.pop((book_id, variant), None)
+
+
+def delete_chapter(book_id: str, chapter: int, variant: str | None = None) -> None:
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    if str(chapter) not in (meta.get("chapters") or {}):
+        raise FileNotFoundError(f"没有第 {chapter} 章")
+    data = _load_voices(book_id)
+    selected = resolve_variant(book_id, variant, data)
+    if not selected:
+        raise FileNotFoundError("这本书还没有任何音色版本的朗读数据")
+    entry = (data.get("voices") or {}).get(selected) or {}
+    chunk_sentences = _entry_chunk_sentences(entry, meta)
+    sentences = meta["chapters"][str(chapter)].get("sentences") or []
+    for chunk in range(_chunk_count(len(sentences), chunk_sentences)):
+        base = _chunk_base(book_id, selected, chapter, chunk)
+        for path in base.parent.glob(f"{base.name}.*"):
+            path.unlink(missing_ok=True)
+    for transcode_dir in _all_transcode_dirs(book_id):
+        for path in transcode_dir.glob(f"{chapter:06d}-*"):
+            path.unlink(missing_ok=True)
+    chapter_summary_path(book_id, selected, chapter).unlink(missing_ok=True)
+    with _SUMMARY_LOCK:
+        _SUMMARY_CACHE.pop((book_id, selected, chapter), None)
+    with _SENTENCE_INDEX_LOCK:
+        _SENTENCE_INDEX_CACHE.pop((book_id, selected, chapter), None)
+    _touch_variant(book_id, selected)
+
+
+def delete_book(book_id: str) -> None:
+    book_id = validate_id(book_id)
+    directory = locate(book_id)
+    if directory is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    resolved = directory.resolve()
+    root = _root().resolve()
+    safe = resolved.parent == root or resolved.name.endswith(".readaloud")
+    if not safe:
+        raise ValueError("拒绝删除非读音数据目录")
+    with _JOBS_LOCK:
+        job = _JOBS.get(book_id)
+        if job and job.get("status") == "running":
+            _stop_event(job).set()
+    # 任务在"当前块"合成完才会退出；没退出就先别删目录，否则线程会把目录写回来
+    deadline = time.time() + 2.5
+    while time.time() < deadline:
+        with _JOBS_LOCK:
+            job = _JOBS.get(book_id)
+            if not job or job.get("status") != "running":
+                break
+        time.sleep(0.1)
+    with _JOBS_LOCK:
+        job = _JOBS.get(book_id)
+        if job and job.get("status") == "running":
+            raise RuntimeError("生成任务正在停止，等当前段合成完再清除")
+    shutil.rmtree(resolved, ignore_errors=True)
+    shutil.rmtree(paths.cache_dir() / "reader_transcode" / book_id, ignore_errors=True)
+    with _INDEX_LOCK:
+        idx = _load_index()
+        idx["books"].pop(book_id, None)
+        _save_index()
+    with _BOOK_LOCK:
+        _BOOK_CACHE.pop(book_id, None)
+    with _VOICES_LOCK:
+        _VOICES_CACHE.pop(book_id, None)
+    with _SUMMARY_LOCK:
+        for key in [k for k in _SUMMARY_CACHE if k[0] == book_id]:
+            _SUMMARY_CACHE.pop(key, None)
+    with _SENTENCE_INDEX_LOCK:
+        for key in [k for k in _SENTENCE_INDEX_CACHE if k[0] == book_id]:
+            _SENTENCE_INDEX_CACHE.pop(key, None)
+    with _STATS_LOCK:
+        for key in [k for k in _STATS_CACHE if k[0] == book_id]:
+            _STATS_CACHE.pop(key, None)
+    with _JOBS_LOCK:
+        _JOBS.pop(book_id, None)
+
+
+def _estimate_voice(voice_ref: str | None):
+    """预估接口按 voice_id / 音色名取音色；找不到就明确报错，不悄悄换成第一个。"""
+    voices = voice_service.list_voices(status="active") or voice_service.list_voices()
+    if not voices:
+        voice_service.ensure_seed()
+        voices = voice_service.list_voices(status="active") or voice_service.list_voices()
+    if not voices:
+        raise FileNotFoundError("没有任何可用音色")
+    ref = str(voice_ref or "").strip()
+    if not ref:
+        return voices[0]
+    if ref.startswith("preset:"):
+        wanted = ref.split(":", 1)[1]
+        for item in voices:
+            if item.name == wanted or item.voice_id == wanted:
+                return item
+        raise FileNotFoundError(f"找不到预置音色: {wanted}")
+    for item in voices:
+        if item.voice_id == ref or item.name == ref:
+            return item
+    raise FileNotFoundError(f"找不到音色: {ref}")
+
+
+def _estimate_pending(
+    stats: dict,
+    overwrite: bool,
+    chapter_index: int | None = None,
+) -> dict:
+    rows = stats.get("chapters") or []
+    if chapter_index is not None:
+        rows = [row for row in rows if int(row.get("index", -1)) == int(chapter_index)]
+    total_chars = sum(int(row.get("chars") or 0) for row in rows)
+    total_sentences = sum(int(row.get("sentences") or 0) for row in rows)
+    total_chunks = sum(int(row.get("chunks_total") or 0) for row in rows)
+    done_chars = sum(int(row.get("done_chars") or 0) for row in rows)
+    done_sentences = sum(int(row.get("done_sentences") or 0) for row in rows)
+    done_chunks = sum(int(row.get("chunks_done") or 0) for row in rows)
+    if overwrite:
+        return {
+            "chars": total_chars,
+            "sentences": total_sentences,
+            "chunks": total_chunks,
+            "chunks_done": 0,
+            "chunks_pending": total_chunks,
+        }
+    return {
+        "chars": max(0, total_chars - done_chars),
+        "sentences": max(0, total_sentences - done_sentences),
+        "chunks": total_chunks,
+        "chunks_done": done_chunks,
+        "chunks_pending": max(0, total_chunks - done_chunks),
+    }
+
+
+def _estimate_block(chars: int, sentences: int, chunks: int, prediction: dict) -> dict:
+    return {
+        "chars": int(chars),
+        "sentences": int(sentences),
+        "chunks": int(chunks),
+        "estimated_audio_ms": int(prediction.get("estimated_audio_ms") or 0),
+        "estimated_ms": int(prediction.get("estimated_ms") or 0),
+        "estimated_bytes": int(prediction.get("estimated_bytes") or 0),
+    }
+
+
+def estimate_book(
+    book_id: str,
+    voice_id: str | None = None,
+    speed: float = 1.0,
+    profile_id: str | None = None,
+    fmt: str | None = None,
+    bitrate: int | None = None,
+    chapter: int | None = None,
+    overwrite: bool = False,
+    engine: str | None = None,
+    probe: bool = True,
+) -> dict:
+    """预估某本书在当前音色/语速/生成类型下的剩余耗时与体积。
+
+    返回 `chapter.pending`（当前章尚未生成部分）与 `book.pending`
+    （整本书尚未生成部分）；`overwrite=True` 时按全部重新生成计算。
+    """
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    meta = _ensure_identity(book_id, meta)
+    voice = _estimate_voice(voice_id)
+    speed = min(4.0, max(0.25, float(speed or 1.0)))
+    if profile_id or fmt or bitrate is not None:
+        profile = audio.resolve_profile(fmt, bitrate, profile_id)
+    else:
+        profile = reader_profile()
+    engine_name = estimate_service.effective_engine_name(voice, engine)
+
+    calibrating = False
+    probe_state = "skipped"
+    if probe:
+        try:
+            estimate_service.ensure_calibration(
+                voice,
+                engine_name=engine_name,
+                speed=speed,
+                profile_id=str(profile["id"]),
+                allow_probe=False,
+            )
+            state = estimate_service.calibration_state(
+                voice.voice_id, engine_name, speed, profile
+            )
+            if not state.get("timing_calibrated"):
+                probe_state = estimate_service.start_probe_async(
+                    voice, engine_name, speed, str(profile["id"])
+                )
+                calibrating = probe_state in {"started", "running"}
+            else:
+                probe_state = "ready"
+        except Exception:  # noqa: BLE001  预估评估失败不阻断接口返回默认估算
+            calibrating = False
+    else:
+        try:
+            estimate_service.ensure_calibration(
+                voice,
+                engine_name=engine_name,
+                speed=speed,
+                profile_id=str(profile["id"]),
+                allow_probe=False,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    data = _load_voices(book_id)
+    target_variant = variant_id_for(voice.voice_id, speed)
+    entry = (data.get("voices") or {}).get(target_variant) or {}
+    stats = variant_stats(book_id, target_variant, meta, entry)
+    rows = stats.get("chapters") or []
+    total_chars = sum(int(row.get("chars") or 0) for row in rows)
+    total_sentences = sum(int(row.get("sentences") or 0) for row in rows)
+    total_chunks = sum(int(row.get("chunks_total") or 0) for row in rows)
+    done_chunks = sum(int(row.get("chunks_done") or 0) for row in rows)
+    if overwrite:
+        chapters_pending = sum(1 for row in rows if int(row.get("chunks_total") or 0) > 0)
+    else:
+        chapters_pending = sum(1 for row in rows if not row.get("ready"))
+
+    book_pending_raw = _estimate_pending(stats, overwrite)
+    book_pending_pred = estimate_service.predict(
+        voice.voice_id,
+        engine_name,
+        speed,
+        profile,
+        book_pending_raw["chars"],
+    )
+    book_full_pred = estimate_service.predict(
+        voice.voice_id, engine_name, speed, profile, total_chars
+    )
+
+    chapter_row = None
+    if rows:
+        if chapter is None:
+            chapter_row = rows[0]
+        else:
+            chapter_row = next(
+                (row for row in rows if int(row.get("index", -1)) == int(chapter)), None
+            )
+            if chapter_row is None:
+                raise FileNotFoundError(f"没有第 {chapter} 章")
+
+    chapter_out = None
+    if chapter_row is not None:
+        chapter_pending_raw = _estimate_pending(stats, overwrite, chapter_row["index"])
+        chapter_pending_pred = estimate_service.predict(
+            voice.voice_id,
+            engine_name,
+            speed,
+            profile,
+            chapter_pending_raw["chars"],
+        )
+        chapter_full_pred = estimate_service.predict(
+            voice.voice_id,
+            engine_name,
+            speed,
+            profile,
+            int(chapter_row.get("chars") or 0),
+        )
+        chapter_out = {
+            "index": int(chapter_row["index"]),
+            "title": chapter_row.get("title", ""),
+            "chars": int(chapter_row.get("chars") or 0),
+            "sentences": int(chapter_row.get("sentences") or 0),
+            "chunks_total": int(chapter_row.get("chunks_total") or 0),
+            "chunks_done": int(chapter_row.get("chunks_done") or 0),
+            "chunks_pending": int(chapter_pending_raw["chunks_pending"]),
+            "ready": bool(chapter_row.get("ready")),
+            "pending": _estimate_block(
+                chapter_pending_raw["chars"],
+                chapter_pending_raw["sentences"],
+                chapter_pending_raw["chunks_pending"],
+                chapter_pending_pred,
+            ),
+            "full": _estimate_block(
+                int(chapter_row.get("chars") or 0),
+                int(chapter_row.get("sentences") or 0),
+                int(chapter_row.get("chunks_total") or 0),
+                chapter_full_pred,
+            ),
+        }
+
+    calibration = estimate_service.calibration_state(
+        voice.voice_id, engine_name, speed, profile
+    )
+    calibration["calibrating"] = bool(calibrating)
+    calibration["probe"] = probe_state
+
+    return {
+        "book_id": book_id,
+        "book_name": meta.get("name", ""),
+        "voice": {
+            "voice_id": voice.voice_id,
+            "voice_name": voice.name,
+            "engine": engine_name,
+            "speed": float(speed),
+        },
+        "profile": {
+            "id": profile["id"],
+            "format": profile["format"],
+            "bitrate": int(profile.get("bitrate") or 0),
+            "label": profile["label"],
+            "ext": profile["ext"],
+            "codec": profile.get("codec", ""),
+            "percent_of_pcm": profile.get("percent_of_pcm"),
+            "bytes_per_hour": int(profile.get("bytes_per_hour") or 0),
+            "mb_per_hour": profile.get("mb_per_hour"),
+        },
+        "overwrite": bool(overwrite),
+        "chunk_sentences": int(stats.get("chunk_sentences") or _chunk_sentences_default()),
+        "chapter": chapter_out,
+        "book": {
+            "total_chapters": int(stats.get("total_chapters") or 0),
+            "done_chapters": int(stats.get("done_chapters") or 0),
+            "chapters_pending": int(chapters_pending),
+            "chunks_total": int(total_chunks),
+            "chunks_done": int(done_chunks),
+            "chunks_pending": int(book_pending_raw["chunks_pending"]),
+            "chars": int(total_chars),
+            "chars_pending": int(book_pending_raw["chars"]),
+            "sentences": int(total_sentences),
+            "sentences_pending": int(book_pending_raw["sentences"]),
+            "existing_bytes": int(stats.get("bytes") or 0),
+            "existing_audio_ms": int(stats.get("duration_ms") or 0),
+            "pending": _estimate_block(
+                book_pending_raw["chars"],
+                book_pending_raw["sentences"],
+                book_pending_raw["chunks_pending"],
+                book_pending_pred,
+            ),
+            "full": _estimate_block(
+                total_chars,
+                total_sentences,
+                total_chunks,
+                book_full_pred,
+            ),
+        },
+        "calibration": calibration,
+        "generated_at": now_iso(),
+    }
+
+
+def list_books() -> list[dict]:
+    idx = _load_index()
+    items = []
+    for book_id, entry in idx.get("books", {}).items():
+        meta = _read_book(book_id) or {}
+        if meta:
+            meta = _ensure_identity(book_id, meta)
+        data = _load_voices(book_id)
+        voices = data.get("voices") or {}
+        default = str(data.get("default") or "")
+        selected = (voices.get(default) or {}) if default else {}
+        items.append(
+            {
+                "book_id": book_id,
+                "name": meta.get("name") or entry.get("name", ""),
+                "md5": meta.get("md5", ""),
+                "file_md5": meta.get("file_md5", ""),
+                "text_md5": meta.get("text_md5", ""),
+                "total": int(meta.get("total") or 0),
+                "storage_dir": entry.get("dir", ""),
+                "voice_id": selected.get("voice_id") or meta.get("voice_id", ""),
+                "voice_name": selected.get("voice_name") or meta.get("voice_name", ""),
+                "variants": len(voices),
+                "variant_id": default,
+                "updated_at": entry.get("updated_at", ""),
+            }
+        )
+    items.sort(key=lambda item: item["updated_at"], reverse=True)
+    return items

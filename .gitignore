@@ -1,0 +1,22 @@
+# runtime data (all local, never committed)
+.idea/
+.cache/
+.tmp/
+.venv/
+data/
+exports/
+backups/
+*.log
+*.readaloud/
+
+# docker：本地环境文件 + 构建前暂存的模型硬链接
+.env
+
+# python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*_probe.wav
+
+# 分发包（scripts/pack_for_mac.py 的产物）
+dist/
