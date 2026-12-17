@@ -105,6 +105,26 @@ class Md5JobRequest(BaseModel):
     bitrate: int | None = Field(default=None, ge=0, description="可选：有损格式码率 bps")
 
 
+class BatchBookItem(BaseModel):
+    book_id: str = Field(description="已收录电子书的 book_id")
+    chapters: list[int] | None = Field(
+        default=None, description="只合成这些章（按数组顺序执行）；不传表示整本"
+    )
+
+
+class BatchJobRequest(BaseModel):
+    books: list[BatchBookItem] = Field(
+        min_length=1, description="要按顺序合成的电子书列表（每本可单独选章）"
+    )
+    voice_id: str | None = Field(default=None, description="音色 ID；整批共用")
+    speed: float = Field(default=1.0, ge=0.25, le=4.0)
+    overwrite: bool = False
+    engine: str | None = None
+    profile: str | None = Field(default=None, description="生成类型预设 ID，如 opus-24 / m4a-48")
+    format: str | None = Field(default=None, description="可选：直接指定生成格式")
+    bitrate: int | None = Field(default=None, ge=0, description="可选：有损格式码率 bps")
+
+
 def _not_found(exc: Exception) -> HTTPException:
     return HTTPException(status_code=404, detail=str(exc))
 
@@ -134,8 +154,46 @@ def books() -> dict:
 
 @router.get("/jobs/active")
 def active_job() -> dict:
-    """当前正在运行的合成任务；页面刷新后用它接上进度并允许停止。"""
-    return {"job": library.active_job()}
+    """当前正在运行的合成任务；页面刷新后用它接上进度并允许停止。
+
+    `batch` 是最近一次批量合成任务（可跨多本电子书），页面用它恢复多选
+    书本与章节、汇总进度；没有批量任务时为 null。
+    """
+    return {"job": library.active_job(), "batch": library.batch_state()}
+
+
+@router.post("/batch/job")
+def start_batch_job(req: BatchJobRequest) -> dict:
+    """开始多本电子书的批量合成（按 books 顺序逐本执行）。"""
+    try:
+        return library.start_batch_job(
+            [item.model_dump() for item in req.books],
+            voice_id=req.voice_id,
+            speed=req.speed,
+            overwrite=req.overwrite,
+            engine=req.engine,
+            profile_id=req.profile,
+            fmt=req.format,
+            bitrate=req.bitrate,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/batch/job")
+def get_batch_job() -> dict:
+    """最近一次批量合成任务（含逐书进度；服务重启后显示 interrupted）。"""
+    return {"batch": library.batch_state()}
+
+
+@router.post("/batch/job/stop")
+def stop_batch_job() -> dict:
+    """停止批量任务：不再开始下一本，当前书完成当前块后停下。"""
+    return {"batch": library.stop_batch_job()}
 
 
 @router.get("/corpus")

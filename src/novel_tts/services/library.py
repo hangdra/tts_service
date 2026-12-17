@@ -1541,6 +1541,677 @@ def start_job(
             raise
 
 
+# --------------------------------------------------------------------------- #
+# 批量任务：一次按顺序合成多本已收录电子书的所选章节
+# --------------------------------------------------------------------------- #
+_BATCH_LOCK = threading.RLock()
+_BATCH: dict[str, Any] | None = None
+_BATCH_LOADED = False
+_BATCH_STOP: threading.Event | None = None
+_BATCH_FILE = "batch_job.json"
+_BATCH_SAVED_KEYS = (
+    "id",
+    "status",
+    "voice_id",
+    "voice_name",
+    "engine",
+    "speed",
+    "overwrite",
+    "profile",
+    "format",
+    "ext",
+    "bitrate",
+    "format_label",
+    "variant_id",
+    "items",
+    "current_book_id",
+    "message",
+    "created_at",
+    "started_at",
+    "started_at_ts",
+    "updated_at",
+    "finished_at",
+    "elapsed_sec",
+)
+
+
+def _batch_file() -> Path:
+    return _root() / _BATCH_FILE
+
+
+def _batch_persistable(batch: dict) -> dict:
+    return {key: batch.get(key) for key in _BATCH_SAVED_KEYS if key in batch}
+
+
+def _save_batch(batch: dict) -> None:
+    try:
+        _atomic_write_json(_batch_file(), _batch_persistable(batch))
+    except OSError:
+        pass
+
+
+def _read_batch_file() -> dict | None:
+    fp = _batch_file()
+    if not fp.exists():
+        return None
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("status") == "running":
+        # 进程重启后线程已不存在：和单书任务一样标成 interrupted，重新开始
+        # 时每本书仍按块哈希跳过已完成的块、复用中间片段，只补齐缺的部分。
+        data["status"] = "interrupted"
+        data["message"] = data.get("message") or "服务重启，批量任务已中断，重新开始会从缺失的块继续"
+        data["current_book_id"] = ""
+        for item in data.get("items") or []:
+            if isinstance(item, dict) and item.get("status") == "running":
+                item["status"] = "interrupted"
+        data["updated_at"] = now_iso()
+    return data
+
+
+def _batch_record() -> dict | None:
+    global _BATCH, _BATCH_LOADED
+    with _BATCH_LOCK:
+        if not _BATCH_LOADED:
+            _BATCH = _read_batch_file()
+            _BATCH_LOADED = True
+        return _BATCH
+
+
+def _batch_plan_item(
+    book_id: str,
+    chapters: list[int] | None,
+    variant: str,
+    overwrite: bool,
+) -> dict:
+    """登记一本待合成电子书：解析章节、预计算本次待合成的块/字/句数量。"""
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    meta_chapters = meta.get("chapters") or {}
+    if chapters:
+        try:
+            order: list[int] = []
+            seen: set[int] = set()
+            for value in chapters:
+                index = int(value)
+                if index in seen or str(index) not in meta_chapters:
+                    continue
+                seen.add(index)
+                order.append(index)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("chapters 必须是整数列表") from exc
+    else:
+        order = sorted(int(index) for index in meta_chapters)
+    if not order:
+        raise ValueError(f"《{meta.get('name') or book_id}》没有可生成的章节")
+
+    data = _load_voices(book_id)
+    entry = (data.get("voices") or {}).get(variant) or {}
+    view = _with_chunk_sentences(meta, entry)
+    tasks, skipped = _build_tasks(book_id, view, variant, order, overwrite)
+    chunk_sentences = int(view.get("__chunk_sentences") or _chunk_sentences_default())
+    pending_chars = 0
+    pending_sentences = 0
+    for chapter, chunk in tasks:
+        chapter_meta = (meta.get("chapters") or {}).get(str(chapter)) or {}
+        sentences = chapter_meta.get("sentences") or []
+        first = chunk * chunk_sentences
+        chunk_sentences_list = sentences[first : first + chunk_sentences]
+        pending_chars += sum(len(sentence) for sentence in chunk_sentences_list)
+        pending_sentences += sum(
+            1 for sentence in chunk_sentences_list if str(sentence or "").strip()
+        )
+    return {
+        "book_id": book_id,
+        "name": meta.get("name") or book_id,
+        "chapters": order,
+        "status": "pending",
+        "variant_id": variant,
+        "pending_chars": pending_chars,
+        "pending_sentences": pending_sentences,
+        "pending_chunks": len(tasks),
+        "skipped": skipped,
+        "job": None,
+        "message": "",
+    }
+
+
+def _batch_item_job(batch: dict, item: dict) -> dict | None:
+    status = str(item.get("status") or "pending")
+    if status == "pending":
+        return None
+    book_id = str(item.get("book_id") or "")
+    variant = str(item.get("variant_id") or batch.get("variant_id") or "")
+    if status in {"running", "interrupted"}:
+        try:
+            live = job_state(book_id, variant or None)
+        except (ValueError, FileNotFoundError):
+            live = None
+        if live is not None:
+            return live
+    saved = item.get("job")
+    return saved if isinstance(saved, dict) else None
+
+
+def _public_batch_item(batch: dict, item: dict) -> dict:
+    job = _batch_item_job(batch, item)
+    status = str(item.get("status") or "pending")
+    pending_chars = int(item.get("pending_chars") or 0)
+    pending_sentences = int(item.get("pending_sentences") or 0)
+    pending_chunks = int(item.get("pending_chunks") or 0)
+    done_chars = 0
+    done_sentences = 0
+    done_chunks = 0
+    job_done = bool(job and job.get("status") == "done")
+    if status == "done" or job_done:
+        done_chars = pending_chars
+        done_sentences = pending_sentences
+        done_chunks = pending_chunks
+    elif job:
+        done_chars = min(pending_chars, int(job.get("task_chars_done") or 0))
+        done_sentences = min(
+            pending_sentences, int(job.get("task_sentences_done") or 0)
+        )
+        done_chunks = min(pending_chunks, int(job.get("chunks_done") or 0))
+    percent = round(done_chars / pending_chars * 100, 1) if pending_chars > 0 else (
+        100.0 if status == "done" else 0.0
+    )
+    out = {
+        "book_id": str(item.get("book_id") or ""),
+        "name": str(item.get("name") or item.get("book_id") or ""),
+        "chapters": list(item.get("chapters") or []),
+        "status": status,
+        "variant_id": str(item.get("variant_id") or batch.get("variant_id") or ""),
+        "pending_chars": pending_chars,
+        "pending_sentences": pending_sentences,
+        "pending_chunks": pending_chunks,
+        "done_chars": done_chars,
+        "done_sentences": done_sentences,
+        "done_chunks": done_chunks,
+        "percent": percent,
+        "message": str(
+            (job or {}).get("message") or item.get("message") or ""
+        ),
+    }
+    if job is not None:
+        out["job"] = job
+    return out
+
+
+def _public_batch(batch: dict, already_running: bool = False) -> dict:
+    with _BATCH_LOCK:
+        status = str(batch.get("status") or "idle")
+        items_out: list[dict] = []
+        live_items: dict[str, dict] = {}
+        for raw in batch.get("items") or []:
+            if not isinstance(raw, dict):
+                continue
+            item = _public_batch_item(batch, raw)
+            items_out.append(item)
+            if item.get("job") is not None:
+                live_items[item["book_id"]] = item["job"]
+
+        task_chars_total = sum(item["pending_chars"] for item in items_out)
+        task_chars_done = sum(item["done_chars"] for item in items_out)
+        task_sentences_total = sum(item["pending_sentences"] for item in items_out)
+        task_sentences_done = sum(item["done_sentences"] for item in items_out)
+        task_chunks_total = sum(item["pending_chunks"] for item in items_out)
+        task_chunks_done = sum(item["done_chunks"] for item in items_out)
+        intermediate_chars = 0
+        intermediate_sentences = 0
+        intermediate_chunks = 0
+        synth_batches_done = 0
+        synth_batches_total = 0
+        skipped = 0
+        rtf_synth_ms = 0
+        rtf_audio_ms = 0
+        resume_partial_chunks = 0
+        for job in live_items.values():
+            intermediate_chars += int(job.get("intermediate_chars") or 0)
+            intermediate_sentences += int(job.get("intermediate_sentences") or 0)
+            intermediate_chunks += int(job.get("intermediate_chunks") or 0)
+            synth_batches_done += int(job.get("synth_batches_done") or 0)
+            synth_batches_total += int(job.get("synth_batches_total") or 0)
+            skipped += int(job.get("skipped") or 0)
+            rtf_synth_ms += int(job.get("rtf_synth_ms") or 0)
+            rtf_audio_ms += int(job.get("rtf_audio_ms") or 0)
+            resume_partial_chunks += int(job.get("resume_partial_chunks") or 0)
+
+        current_book_id = str(batch.get("current_book_id") or "")
+        current_item = next(
+            (
+                item
+                for item in items_out
+                if item["book_id"] == current_book_id and item["status"] == "running"
+            ),
+            None,
+        )
+        live_job = live_items.get(current_book_id) if current_item else None
+        current = None
+        saving = None
+        live_batch = None
+        if live_job:
+            book_label = current_item.get("name") if current_item else ""
+            current = live_job.get("current")
+            saving = live_job.get("saving")
+            live_batch = live_job.get("batch")
+            if isinstance(current, dict):
+                current = {
+                    **current,
+                    "book_id": current_book_id,
+                    "book_name": book_label,
+                }
+            if isinstance(saving, dict):
+                saving = {
+                    **saving,
+                    "book_id": current_book_id,
+                    "book_name": book_label,
+                }
+
+        started_ts = batch.get("started_at_ts")
+        elapsed = None
+        if status == "running" and started_ts:
+            elapsed = max(0.0, time.time() - float(started_ts))
+        elif batch.get("elapsed_sec") is not None:
+            elapsed = float(batch.get("elapsed_sec") or 0)
+        elif started_ts:
+            elapsed = max(0.0, time.time() - float(started_ts))
+        eta = None
+        if status == "running" and elapsed is not None:
+            if task_chars_total > 0 and task_chars_done > 0:
+                eta = elapsed / task_chars_done * max(
+                    0, task_chars_total - task_chars_done
+                )
+            elif isinstance(live_batch, dict):
+                batch_done = int(live_batch.get("done") or 0)
+                batch_total = int(live_batch.get("total") or 0)
+                if batch_done > 0 and batch_total > batch_done:
+                    eta = elapsed / batch_done * (batch_total - batch_done)
+        percent = (
+            task_chars_done / task_chars_total * 100
+            if task_chars_total > 0
+            else (100.0 if status == "done" else 0.0)
+        )
+        out = {
+            "id": str(batch.get("id") or ""),
+            "status": status,
+            "running": status == "running",
+            "voice_id": str(batch.get("voice_id") or ""),
+            "voice_name": str(batch.get("voice_name") or ""),
+            "engine": str(batch.get("engine") or ""),
+            "speed": float(batch.get("speed") or 1.0),
+            "overwrite": bool(batch.get("overwrite")),
+            "profile": str(batch.get("profile") or ""),
+            "format": str(batch.get("format") or ""),
+            "bitrate": int(batch.get("bitrate") or 0),
+            "format_label": str(batch.get("format_label") or ""),
+            "variant_id": str(batch.get("variant_id") or ""),
+            "total_books": len(items_out),
+            "done_books": sum(1 for item in items_out if item["status"] == "done"),
+            "current_book_id": current_book_id,
+            "current_book_name": str((current_item or {}).get("name") or ""),
+            "items": items_out,
+            "task_chars_total": task_chars_total,
+            "task_chars_done": task_chars_done,
+            "task_sentences_total": task_sentences_total,
+            "task_sentences_done": task_sentences_done,
+            "task_chunks_total": task_chunks_total,
+            "task_chunks_done": task_chunks_done,
+            "chunks_total": task_chunks_total,
+            "chunks_done": task_chunks_done,
+            "pending_chars": task_chars_total,
+            "pending_sentences": task_sentences_total,
+            "total_chars": sum(
+                int((job or {}).get("total_chars") or 0)
+                for job in live_items.values()
+            ),
+            "done_chars": sum(
+                int((job or {}).get("done_chars") or 0)
+                for job in live_items.values()
+            ),
+            "total_sentences": sum(
+                int((job or {}).get("total_sentences") or 0)
+                for job in live_items.values()
+            ),
+            "done_sentences": sum(
+                int((job or {}).get("done_sentences") or 0)
+                for job in live_items.values()
+            ),
+            "synth_batches_done": synth_batches_done,
+            "synth_batches_total": synth_batches_total,
+            "intermediate_chars": intermediate_chars,
+            "intermediate_sentences": intermediate_sentences,
+            "intermediate_chunks": intermediate_chunks,
+            "rtf_synth_ms": rtf_synth_ms,
+            "rtf_audio_ms": rtf_audio_ms,
+            "rtf": (
+                round(rtf_synth_ms / rtf_audio_ms, 4)
+                if rtf_audio_ms > 0
+                else None
+            ),
+            "resume_partial_chunks": resume_partial_chunks,
+            "skipped": skipped,
+            "percent": percent,
+            "batch": live_batch,
+            "current": current,
+            "saving": saving,
+            "message": str(batch.get("message") or ""),
+            "created_at": str(batch.get("created_at") or ""),
+            "started_at": str(batch.get("started_at") or ""),
+            "updated_at": str(batch.get("updated_at") or ""),
+            "finished_at": str(batch.get("finished_at") or ""),
+            "elapsed_sec": round(elapsed, 1) if elapsed is not None else None,
+            "eta_sec": round(eta, 1) if eta is not None else None,
+        }
+        if already_running:
+            out["already_running"] = True
+        return out
+
+
+def batch_state() -> dict | None:
+    """最近一次批量合成任务（含逐书进度）；没有则 None。"""
+    with _BATCH_LOCK:
+        batch = _batch_record()
+        return _public_batch(batch) if batch is not None else None
+
+
+def _wait_no_running_job(stop_event: threading.Event) -> bool:
+    while not stop_event.is_set():
+        with _JOBS_LOCK:
+            busy = any(j.get("status") == "running" for j in _JOBS.values())
+        if not busy and not _GEN_LOCK.locked():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def _wait_book_job(
+    book_id: str, variant: str, stop_event: threading.Event
+) -> dict | None:
+    sent_stop = False
+    while True:
+        try:
+            state = job_state(book_id, variant or None)
+        except (ValueError, FileNotFoundError):
+            state = None
+        if not state or state.get("status") != "running":
+            return state
+        if stop_event.is_set() and not sent_stop:
+            try:
+                stop_job(book_id)
+            except (ValueError, FileNotFoundError):
+                pass
+            sent_stop = True
+        time.sleep(0.2)
+
+
+def _run_batch(batch: dict, stop_event: threading.Event) -> None:
+    global _BATCH_STOP
+    status = "done"
+    message = ""
+    started_ts = float(batch.get("started_at_ts") or time.time())
+    item: dict = {}
+    try:
+        items = batch.get("items") or []
+        for item in items:
+            if stop_event.is_set():
+                status = "stopped"
+                message = "已停止"
+                break
+            book_id = str(item.get("book_id") or "")
+            started = False
+            job: dict = {}
+            while not started:
+                if not _wait_no_running_job(stop_event):
+                    status = "stopped"
+                    message = "已停止"
+                    break
+                try:
+                    job = start_job(
+                        book_id,
+                        chapters=[int(value) for value in (item.get("chapters") or [])]
+                        or None,
+                        voice_id=str(batch.get("voice_id") or ""),
+                        speed=float(batch.get("speed") or 1.0),
+                        overwrite=bool(batch.get("overwrite")),
+                        engine=str(batch.get("engine") or "") or None,
+                        profile_id=str(batch.get("profile") or "") or None,
+                        fmt=str(batch.get("format") or "") or None,
+                        bitrate=int(batch.get("bitrate") or 0) or None,
+                    )
+                except RuntimeError as exc:
+                    if "另一个预生成任务正在运行" in str(exc):
+                        time.sleep(0.2)
+                        continue
+                    raise
+                if job.get("already_running"):
+                    # 这一本恰好有外部任务在跑：等它结束后再按本次所选章节
+                    # 重新发起，避免把外部任务误当成批量任务的进度。
+                    _wait_book_job(book_id, str(job.get("variant_id") or ""), stop_event)
+                    continue
+                started = True
+            if not started:
+                break
+            if stop_event.is_set():
+                try:
+                    stop_job(book_id)
+                except (ValueError, FileNotFoundError):
+                    pass
+            with _BATCH_LOCK:
+                item["variant_id"] = str(
+                    job.get("variant_id") or batch.get("variant_id") or ""
+                )
+                running_now = job.get("status") == "running"
+                item["status"] = (
+                    "running" if running_now else str(job.get("status") or "done")
+                )
+                item["job"] = None
+                batch["current_book_id"] = book_id if running_now else ""
+                batch["updated_at"] = now_iso()
+                _save_batch(batch)
+            variant = str(item.get("variant_id") or batch.get("variant_id") or "")
+            final_state = (
+                _wait_book_job(book_id, variant, stop_event)
+                if job.get("status") == "running"
+                else job
+            )
+            if not isinstance(final_state, dict):
+                final_state = {"status": "error", "message": "任务状态丢失"}
+            final_status = str(final_state.get("status") or "error")
+            with _BATCH_LOCK:
+                item["status"] = final_status
+                item["job"] = final_state
+                item["message"] = str(final_state.get("message") or "")
+                batch["current_book_id"] = ""
+                batch["updated_at"] = now_iso()
+                _save_batch(batch)
+            if final_status == "done":
+                continue
+            if final_status == "stopped":
+                status = "stopped"
+                message = (
+                    "已停止"
+                    if stop_event.is_set()
+                    else str(final_state.get("message") or "已停止")
+                )
+                break
+            if final_status == "error":
+                status = "error"
+                message = (
+                    f"《{item.get('name') or book_id}》"
+                    f"{final_state.get('message') or '合成失败'}"
+                )
+                break
+            status = "stopped" if stop_event.is_set() else "error"
+            message = str(
+                final_state.get("message") or f"任务状态：{final_status}"
+            )
+            break
+        else:
+            if stop_event.is_set():
+                status = "stopped"
+                message = "已停止"
+            else:
+                status = "done"
+                message = "已全部生成"
+    except Exception as exc:  # noqa: BLE001  后台线程必须把失败写回批量任务
+        status = "error"
+        message = f"{type(exc).__name__}: {exc}"[:500]
+        if isinstance(item, dict) and item:
+            with _BATCH_LOCK:
+                item["status"] = "error"
+                item["message"] = message
+    finally:
+        with _BATCH_LOCK:
+            batch["status"] = status
+            batch["message"] = message or str(batch.get("message") or "")
+            batch["current_book_id"] = ""
+            batch["finished_at"] = now_iso()
+            batch["updated_at"] = now_iso()
+            try:
+                batch["elapsed_sec"] = round(
+                    max(0.0, time.time() - started_ts), 1
+                )
+            except (TypeError, ValueError):
+                pass
+            _save_batch(batch)
+            if _BATCH_STOP is stop_event:
+                _BATCH_STOP = None
+
+
+def start_batch_job(
+    books: list[dict],
+    voice_id: str | None = None,
+    speed: float = 1.0,
+    overwrite: bool = False,
+    engine: str | None = None,
+    profile_id: str | None = None,
+    fmt: str | None = None,
+    bitrate: int | None = None,
+) -> dict:
+    """开始一个按顺序处理多本电子书的批量任务。
+
+    每本书仍走普通单书任务（独立 `job.json`、独立进度、只补缺块），
+    所以消费者按书触发/查询/停止、以及中断后续跑的行为完全不变。
+    """
+    global _BATCH, _BATCH_LOADED, _BATCH_STOP
+    if not isinstance(books, (list, tuple)) or not books:
+        raise ValueError("请至少选择一本电子书")
+    if profile_id or fmt or bitrate is not None:
+        output_profile = audio.resolve_profile(fmt, bitrate, profile_id)
+    else:
+        output_profile = reader_profile()
+    voice = voice_service.resolve(voice_id)
+    engine_name = (engine or voice.engine_hint or "").strip() or None
+    variant = variant_id_for(voice.voice_id, float(speed))
+    if (engine_name or "").lower().startswith("qwen3tts"):
+        try:
+            from ..engines.qwen3tts import vram_info  # noqa: PLC0415
+
+            info = vram_info()
+        except Exception:  # noqa: BLE001
+            info = {}
+        if info.get("available") and info.get("level") == "critical":
+            raise RuntimeError(
+                f"显存不足（空闲 {info.get('free_mb')} MiB，安全线 {info.get('floor_mb')} MiB），"
+                "请先关闭占用显存的程序或重启服务后再开始合成"
+            )
+    with _BATCH_LOCK:
+        existing = _batch_record()
+        if existing is not None and existing.get("status") == "running":
+            return _public_batch(existing, already_running=True)
+        with _JOBS_LOCK:
+            other = next(
+                (j for j in _JOBS.values() if j.get("status") == "running"), None
+            )
+        if other is not None or _GEN_LOCK.locked():
+            other_id = other.get("book_id") if other else "未知"
+            raise RuntimeError(
+                f"另一个预生成任务正在运行（{other_id}），先停止它再开始"
+            )
+        items: list[dict] = []
+        seen: set[str] = set()
+        for raw in books:
+            if isinstance(raw, dict):
+                raw_book_id = raw.get("book_id")
+                chapters_raw = raw.get("chapters")
+            else:
+                raw_book_id = raw
+                chapters_raw = None
+            book_id = validate_id(str(raw_book_id or ""))
+            if book_id in seen:
+                raise ValueError(f"同一本电子书不能重复选择: {book_id}")
+            seen.add(book_id)
+            items.append(
+                _batch_plan_item(book_id, chapters_raw, variant, bool(overwrite))
+            )
+        batch: dict[str, Any] = {
+            "id": f"batch-{int(time.time() * 1000)}",
+            "status": "running",
+            "voice_id": voice.voice_id,
+            "voice_name": voice.name,
+            "engine": engine_name or "",
+            "speed": float(speed),
+            "overwrite": bool(overwrite),
+            "profile": str(output_profile.get("id") or ""),
+            "format": output_profile["format"],
+            "ext": output_profile["ext"],
+            "bitrate": int(output_profile.get("bitrate") or 0),
+            "format_label": output_profile["label"],
+            "variant_id": variant,
+            "items": items,
+            "current_book_id": "",
+            "message": "",
+            "created_at": now_iso(),
+            "started_at": now_iso(),
+            "started_at_ts": time.time(),
+            "updated_at": now_iso(),
+            "finished_at": "",
+            "elapsed_sec": None,
+        }
+        _BATCH = batch
+        _BATCH_LOADED = True
+        _save_batch(batch)
+        event = threading.Event()
+        _BATCH_STOP = event
+        thread = threading.Thread(
+            target=_run_batch,
+            args=(batch, event),
+            name="reader-batch-job",
+            daemon=True,
+        )
+        thread.start()
+        return _public_batch(batch)
+
+
+def stop_batch_job() -> dict | None:
+    """请求停止批量任务：不再开始下一本，当前书在完成当前块后停止。"""
+    with _BATCH_LOCK:
+        batch = _batch_record()
+        if batch is None:
+            return None
+        if batch.get("status") != "running":
+            return _public_batch(batch)
+        event = _BATCH_STOP
+        if event is not None:
+            event.set()
+        current = str(batch.get("current_book_id") or "")
+        batch["updated_at"] = now_iso()
+        _save_batch(batch)
+    if current:
+        try:
+            stop_job(current)
+        except (ValueError, FileNotFoundError):
+            pass
+    return batch_state()
+
+
 def _reader_group_sentences() -> int:
     """一次引擎调用合并多少句（跨块、跨章节）。默认按批大小放大句子池，便于按长度分桶。"""
     raw = (os.environ.get("NOVEL_TTS_READER_GROUP_SENTENCES") or "").strip()
