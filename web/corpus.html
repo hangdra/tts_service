@@ -159,7 +159,7 @@
       </div>
       <div class="player-info" id="previewInfo"></div>
       <audio id="previewAudio" controls preload="none"></audio>
-      <div class="hint">点章节里的音色标签开始试听；勾选「逐块播放」后每块播完会停住，点「下一块」继续。</div>
+      <div class="hint">点章节里的音色标签开始试听；勾选「逐块播放」后，每块播完会自动接着播放下一块；不勾选时只播当前块，可点「下一块」继续。</div>
     </div>
 
     <div class="action-bar">
@@ -990,7 +990,7 @@
     const p = S.preview;
     if (!p) return;
     p.finished = true;
-    if (p.pos + 1 < p.chunks.length && !$('#previewStep').checked) {
+    if (p.pos + 1 < p.chunks.length && $('#previewStep').checked) {
       playPreviewChunk(p.pos + 1);
       return;
     }
