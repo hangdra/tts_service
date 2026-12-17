@@ -19,6 +19,9 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from .tts_cache import normalize_sentence_text as cache_normalize_text
+from .tts_cache import sentence_md5 as cache_sentence_md5
+
 MD5_VERSION = 1
 MD5_ALGO = "md5"
 

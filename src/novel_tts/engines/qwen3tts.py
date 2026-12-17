@@ -12,9 +12,12 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import importlib.util
+import logging
 import os
 import threading
+import time
 import types
 from contextlib import contextmanager
 from pathlib import Path
@@ -25,15 +28,23 @@ import numpy as np
 from ..assets import store
 from ..assets.model import VoiceAsset
 from ..platform import audio, paths
+from ..services.sampling import SamplingParams
 from .base import TTSEngine
 
-_LOCK = threading.Lock()
+logger = logging.getLogger(__name__)
+
+# 模型加载/预热会在内部再次进入锁（_load → _warm_synth），用 RLock 避免自锁。
+_LOCK = threading.RLock()
 _BASE_MODEL: Any = None
 _CUSTOM_MODEL: Any = None
 _ERROR: str | None = None
 _PROMPTS: dict[tuple, Any] = {}
+_PROMPT_CACHE_HITS = 0
+_PROMPT_CACHE_MISSES = 0
 _LOAD_MS: dict[str, int] = {}
 _WARMUP_MS: int = 0
+_WARMED: set[str] = set()
+_LAST_VRAM_WARN = 0.0
 
 
 @contextmanager
@@ -222,6 +233,338 @@ def _max_new_tokens(text: str) -> int:
     return max(96, min(1024, len(text) * 16))
 
 
+def _talker_of(model):
+    return getattr(getattr(model, "model", None), "talker", None)
+
+
+def _graph_batch_target() -> int:
+    try:
+        from ..config import settings  # noqa: PLC0415
+
+        return max(1, int(settings.batch_size))
+    except Exception:  # noqa: BLE001
+        return 32
+
+
+def _disable_graph(model) -> None:
+    """停止使用 CUDA Graph，改走显存安全的官方分片路径。"""
+    talker = _talker_of(model)
+    if talker is None:
+        return
+    runner = getattr(talker, "_novel_tts_graph", None)
+    if runner is not None:
+        runner._disabled = True
+    try:
+        setattr(talker, "_novel_tts_fast_generate", False)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def vram_info() -> dict[str, Any]:
+    """当前显存水位（给系统信息/批处理页面预警用；不加载模型）。"""
+    try:
+        import torch  # noqa: PLC0415
+
+        if not torch.cuda.is_available():
+            return {"available": False}
+        free, total = torch.cuda.mem_get_info()
+        allocated = int(torch.cuda.memory_allocated())
+        reserved = int(torch.cuda.memory_reserved())
+        used = int(total - free)
+        min_free = _env_int("NOVEL_TTS_VRAM_WARN_FREE_MB", 1536) * 1024**2
+        hard_floor = _env_int("NOVEL_TTS_VRAM_FLOOR_MB", 512) * 1024**2
+        if free <= hard_floor:
+            level = "critical"
+        elif free <= min_free:
+            level = "warning"
+        else:
+            level = "ok"
+        return {
+            "available": True,
+            "total_mb": int(total // 1024**2),
+            "free_mb": int(free // 1024**2),
+            "used_mb": int(used // 1024**2),
+            "used_percent": round(used / max(1, total) * 100, 1),
+            "torch_allocated_mb": int(allocated // 1024**2),
+            "torch_reserved_mb": int(reserved // 1024**2),
+            "warn_free_mb": int(min_free // 1024**2),
+            "floor_mb": int(hard_floor // 1024**2),
+            "level": level,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "error": str(exc)}
+
+
+def _ensure_vram_headroom(min_free_mb: int, *, context: str) -> None:
+    """空闲显存低于安全线就拒绝继续分配，避免把显存打满后系统级卡死。"""
+    global _LAST_VRAM_WARN
+    try:
+        import torch  # noqa: PLC0415
+
+        if not torch.cuda.is_available():
+            return
+        free, total = torch.cuda.mem_get_info()
+        need = max(0, int(min_free_mb)) * 1024**2
+        if free < need:
+            _release_cuda_cache()
+            free, _total = torch.cuda.mem_get_info()
+        if free < need:
+            raise MemoryError(
+                f"显存不足：{context} 需要至少保留 {need // 1024**2} MiB 空闲，"
+                f"当前只有 {free // 1024**2} MiB（总 {total // 1024**2} MiB）。"
+                "已中止本次合成以免显存打满卡死；请关闭占用显存的程序后重试。"
+            )
+        warn = _env_int("NOVEL_TTS_VRAM_WARN_FREE_MB", 1536) * 1024**2
+        if free < warn and time.time() - _LAST_VRAM_WARN > 30.0:
+            _LAST_VRAM_WARN = time.time()
+            logger.warning(
+                "显存水位预警（%s）：空闲 %d MiB / 总 %d MiB，低于预警线 %d MiB",
+                context,
+                free // 1024**2,
+                total // 1024**2,
+                warn // 1024**2,
+            )
+    except MemoryError:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _graph_runner_active(model) -> bool:
+    """当前模型的 talker 是否正走可用的 CUDA Graph 路径。"""
+    talker = _talker_of(model)
+    if talker is None or not getattr(talker, "_novel_tts_fast_generate", False):
+        return False
+    runner = getattr(talker, "_novel_tts_graph", None)
+    return runner is not None and not getattr(runner, "_disabled", True)
+
+
+def _official_batch_limit(model, max_new_tokens: int, count: int) -> int:
+    """CUDA Graph 不可用时，官方 generate 的动态 KV cache 能承受的最大批。
+
+    官方 HF generate 按 batch×已生成帧数动态申请 KV：批 32、1024 帧约 3.7 GB。
+    显存紧张时直接整批走官方路径会把显存打满（WDDM 分页后合成慢几十倍甚至
+    看起来卡死）。按当前空闲显存给一个保守上限，必要时拆成小批串行。
+    """
+    if count <= 1:
+        return 1
+    try:
+        import torch  # noqa: PLC0415
+
+        if not torch.cuda.is_available():
+            return count
+        talker = _talker_of(model)
+        cfg = getattr(getattr(talker, "model", None), "config", None)
+        if cfg is None:
+            return count
+        layers = int(getattr(cfg, "num_hidden_layers", 0) or 0)
+        kv_heads = int(getattr(cfg, "num_key_value_heads", 0) or 0)
+        head_dim = int(getattr(cfg, "head_dim", 0) or 0)
+        if layers <= 0 or kv_heads <= 0 or head_dim <= 0:
+            return count
+        dtype = next(talker.parameters()).dtype
+        elem_bytes = torch.finfo(dtype).bits // 8
+        per_row = max(
+            1,
+            int(max_new_tokens) * layers * kv_heads * head_dim * 2 * elem_bytes,
+        )
+        free, _total = torch.cuda.mem_get_info()
+        floor_mb = _env_int("NOVEL_TTS_VRAM_FLOOR_MB", 512)
+        if free < (floor_mb + 128) * 1024**2:
+            raise MemoryError(
+                f"显存不足：官方解码需要至少 {floor_mb + 128} MiB 空闲，"
+                f"当前只有 {free // 1024**2} MiB。已中止，避免显存打满卡死。"
+            )
+        # 留下 1 GB 给模型临时激活/codec decode，且最多只用剩余空闲的一半
+        usable = max(0, int((free - 1024 * 1024**2) * 0.5))
+        limit = max(1, usable // per_row)
+        return max(1, min(count, limit))
+    except MemoryError:
+        raise
+    except Exception:  # noqa: BLE001
+        return count
+
+
+def _run_chunked_batches(model, count: int, max_tokens_at, call):
+    """调用 call(indices) -> (wavs, sr)，显存不足/图预算不足时自动拆小批。"""
+    try:
+        from .qwen3tts_graph import GraphBudgetExceeded  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        class GraphBudgetExceeded(Exception):  # type: ignore[no-redef]
+            pass
+
+    wavs_all: list = []
+    sr_out = 0
+
+    def run(indices: list[int]) -> None:
+        nonlocal sr_out
+        if not indices:
+            return
+        _ensure_vram_headroom(_env_int("NOVEL_TTS_VRAM_FLOOR_MB", 512), context="批量合成")
+        max_tokens = max(int(max_tokens_at(i)) for i in indices)
+        if _graph_runner_active(model):
+            target = _graph_batch_target()
+            if len(indices) > target:
+                for start in range(0, len(indices), target):
+                    run(indices[start : start + target])
+                return
+            padded = list(indices)
+            if len(padded) > 1 and len(padded) < target:
+                # 固定批形状：2..N 句一律补到 batch_size，只捕获一张图、永不驱逐。
+                padded.extend([indices[-1]] * (target - len(padded)))
+            try:
+                part, sr = call(padded)
+            except GraphBudgetExceeded as exc:
+                # 不再拆小批去捕获新形状：直接停用图路径，整批改走安全官方分片。
+                logger.warning("CUDA Graph 不可用，停用图路径并改用官方分片: %s", exc)
+                _disable_graph(model)
+                run(indices)
+                return
+            wavs_all.extend(part[: len(indices)])
+            if sr:
+                sr_out = int(sr)
+            return
+        if not _graph_runner_active(model):
+            limit = _official_batch_limit(model, max_tokens, len(indices))
+            if limit < len(indices):
+                logger.warning(
+                    "显存紧张，批 %d 拆为 %d + %d 走官方解码",
+                    len(indices),
+                    limit,
+                    len(indices) - limit,
+                )
+                run(indices[:limit])
+                run(indices[limit:])
+                return
+        part, sr = call(indices)
+        wavs_all.extend(part)
+        if sr:
+            sr_out = int(sr)
+
+    run(list(range(count)))
+    return wavs_all, sr_out
+
+
+def _sampling(sampling: SamplingParams | dict | None) -> SamplingParams:
+    # 请求没带参数时也必须落到“官方推荐值”，绝不交给模型默认值碰运气
+    return SamplingParams.coerce(sampling, base=SamplingParams.defaults())
+
+
+def _generation_kwargs(params: SamplingParams) -> dict[str, Any]:
+    """Qwen3-TTS 实际接受的采样参数。
+
+    ``repetition_window`` 是需求侧的诊断字段，但 Qwen3-TTS / transformers 的
+    generate 不接受它，-1 的语义就是“全历史重复惩罚”。这里不传，以免 TypeError；
+    其他窗口值当前无法生效，明确记录告警。
+    """
+    if params.repetition_window != -1:
+        logger.warning(
+            "Qwen3-TTS 不支持 repetition_window=%s，本次按 -1（全历史）执行",
+            params.repetition_window,
+        )
+    return params.generation_kwargs()
+
+
+def _apply_seed(params: SamplingParams) -> bool:
+    """合成前尽可能固定 RNG；返回本次是否按 seed 做了约束。"""
+    if params.seed is None:
+        logger.warning("本次合成未设置 seed，结果不可复现（采样参数=%s）", params.canonical_json())
+        return False
+    import torch  # noqa: PLC0415
+
+    seed = int(params.seed)
+    torch.manual_seed(seed)
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    except Exception:  # noqa: BLE001
+        pass
+    logger.info("Qwen3-TTS sampling=%s seed=%s", params.canonical_json(), seed)
+    return True
+
+
+def _prompt_cache_dir() -> Path:
+    return paths.cache_dir() / "voice-prompts"
+
+
+def _ref_digest(voice: VoiceAsset) -> str:
+    ref = store.ref_wav_path(voice)
+    try:
+        digest = hashlib.sha256()
+        with ref.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 256), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return str(voice.content_hash or voice.voice_id)
+
+
+def prompt_cache_key(voice: VoiceAsset) -> str:
+    """参考音频内容哈希 + 转录文本 + 模式 + Base 模型路径 → x-vector 缓存键。"""
+    ref_text = (voice.ref_text or "").strip()
+    raw = "|".join(
+        [
+            _ref_digest(voice),
+            ref_text,
+            "xvector-only" if not ref_text else "icl",
+            str(base_model_dir()),
+        ]
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def prompt_cache_path(voice: VoiceAsset) -> Path:
+    key = prompt_cache_key(voice)
+    return _prompt_cache_dir() / key[:2] / f"{key}.pt"
+
+
+def _save_prompt_items(path: Path, items: list) -> None:
+    """把 x-vector / ref_code 落盘；失败只影响缓存，不影响本次合成。"""
+    try:
+        import torch  # noqa: PLC0415
+
+        payload = [
+            {
+                "ref_code": item.ref_code,
+                "ref_spk_embedding": item.ref_spk_embedding,
+                "x_vector_only_mode": bool(item.x_vector_only_mode),
+                "icl_mode": bool(item.icl_mode),
+                "ref_text": item.ref_text,
+            }
+            for item in items
+        ]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(
+            f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        torch.save(payload, tmp)
+        os.replace(tmp, path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("保存 x-vector 缓存失败 %s: %s", path, exc)
+
+
+def _load_prompt_items(path: Path) -> list | None:
+    try:
+        import torch  # noqa: PLC0415
+
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+        out = []
+        for item in payload:
+            out.append(
+                types.SimpleNamespace(
+                    ref_code=item.get("ref_code"),
+                    ref_spk_embedding=item.get("ref_spk_embedding"),
+                    x_vector_only_mode=bool(item.get("x_vector_only_mode")),
+                    icl_mode=bool(item.get("icl_mode")),
+                    ref_text=item.get("ref_text"),
+                )
+            )
+        return out or None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取 x-vector 缓存失败 %s: %s", path, exc)
+        return None
+
+
 def _device(torch) -> str | None:
     """设备选择：显式环境变量 > CUDA > Apple MPS > CPU。
 
@@ -309,9 +652,21 @@ class Qwen3TTSEngine(TTSEngine):
             "clone_ready": base_present(),
             "custom_model": str(custom_model_dir()),
             "custom_ready": custom_present(),
+            # 懒加载：预置/随机音色只加载 CustomVoice；克隆音色用到时才加载 Base。
+            "loaded": {
+                "base": _BASE_MODEL is not None,
+                "custom": _CUSTOM_MODEL is not None,
+            },
+            "warmed": sorted(_WARMED),
+            "preload": (os.environ.get("NOVEL_TTS_PRELOAD") or "auto").strip().lower(),
             "load_ms": dict(_LOAD_MS),
             "warmup_ms": _WARMUP_MS,
             "error": _ERROR,
+            "prompt_cache": {
+                "hits": _PROMPT_CACHE_HITS,
+                "misses": _PROMPT_CACHE_MISSES,
+                "dir": str(_prompt_cache_dir()),
+            },
         }
         # CUDA Graph 捕获次数/图数量：排障“为什么这次慢了”的关键指标。
         try:
@@ -359,11 +714,32 @@ class Qwen3TTSEngine(TTSEngine):
             if not _present(root):
                 _ERROR = f"模型缺失: {root}"
                 raise RuntimeError(_ERROR)
+            dtype = _torch_dtype(torch)
+            device = _device(torch)
+            if device and device.startswith("cuda"):
+                _ensure_vram_headroom(
+                    _env_int("NOVEL_TTS_VRAM_LOAD_FREE_MB", 4096),
+                    context=f"加载模型({kind})",
+                )
+            # 已知风险：float16 decode 在首个缓存步后 logits 退化为重复 token，
+            # 输出非语音噪声。Qwen3-TTS 原生权重是 bfloat16，CUDA 上默认已用
+            # bf16；这里对显式 fp16 做保护（确需对照实验可设 ALLOW_FP16=1）。
+            if (
+                kind == "custom"
+                and device
+                and device.startswith("cuda")
+                and dtype == torch.float16
+                and os.environ.get("NOVEL_TTS_ALLOW_FP16", "0") != "1"
+            ):
+                logger.warning(
+                    "CustomVoice 在 CUDA 上不支持 float16 稳定解码（原生 bfloat16），"
+                    "已将权重 dtype 提升为 bfloat16；如确需复现缺陷请设 NOVEL_TTS_ALLOW_FP16=1"
+                )
+                dtype = torch.bfloat16
             kwargs: dict[str, Any] = {
-                "dtype": _torch_dtype(torch),
+                "dtype": dtype,
                 "attn_implementation": os.environ.get("NOVEL_TTS_ATTN", "sdpa"),
             }
-            device = _device(torch)
             if device:
                 kwargs["device_map"] = device
             try:
@@ -379,15 +755,33 @@ class Qwen3TTSEngine(TTSEngine):
             _LOAD_MS[kind] = int(round((_time.perf_counter() - t_load) * 1000))
             _install_cuda_graph(model)
             _install_codec_limit(model)
+            if kind not in _WARMED:
+                # 按需加载后立刻付掉 codec autotune / 首张图捕获；失败不影响模型可用。
+                try:
+                    self._warm_synth(kind, model)
+                except Exception:  # noqa: BLE001
+                    pass
+                _WARMED.add(kind)
             return model
 
     def _prompt(self, voice: VoiceAsset):
+        global _PROMPT_CACHE_HITS, _PROMPT_CACHE_MISSES
         model = self._load("base")
         ref_text = (voice.ref_text or "").strip()
-        key = (voice.content_hash or voice.voice_id, bool(ref_text))
+        # 参考文本也是 ICL 的一部分：转录错一个字都会让克隆音色漂移，必须进 key。
+        key = prompt_cache_key(voice)
         with _LOCK:
             if key in _PROMPTS:
+                _PROMPT_CACHE_HITS += 1
                 return _PROMPTS[key]
+            cache_path = _prompt_cache_dir() / key[:2] / f"{key}.pt"
+            if cache_path.exists():
+                loaded = _load_prompt_items(cache_path)
+                if loaded:
+                    _PROMPTS[key] = loaded
+                    _PROMPT_CACHE_HITS += 1
+                    logger.info("x-vector 磁盘缓存命中: %s", cache_path.name)
+                    return loaded
             ref = store.ref_wav_path(voice)
             if not ref.exists():
                 raise FileNotFoundError(f"参考音频缺失: {ref}")
@@ -396,6 +790,8 @@ class Qwen3TTSEngine(TTSEngine):
             else:
                 items = model.create_voice_clone_prompt(ref_audio=str(ref), x_vector_only_mode=True)
             _PROMPTS[key] = items
+            _PROMPT_CACHE_MISSES += 1
+            _save_prompt_items(cache_path, items)
             return items
 
     def _post(self, data: np.ndarray, sr: int, sample_rate: int, speed: float) -> np.ndarray:
@@ -406,28 +802,51 @@ class Qwen3TTSEngine(TTSEngine):
             data = audio.time_stretch(data, sample_rate, speed)
         return data
 
-    def _synth_clone(self, text: str, voice: VoiceAsset, speed: float, sample_rate: int) -> np.ndarray:
+    def _synth_clone(
+        self,
+        text: str,
+        voice: VoiceAsset,
+        speed: float,
+        sample_rate: int,
+        sampling: SamplingParams | dict | None = None,
+    ) -> np.ndarray:
         model = self._load("base")
         prompt = self._prompt(voice)
+        params = _sampling(sampling)
+        kwargs = _generation_kwargs(params)
+        _ensure_vram_headroom(_env_int("NOVEL_TTS_VRAM_FLOOR_MB", 512), context="合成")
         with _LOCK, _no_gc():
+            _apply_seed(params)
             wavs, sr = model.generate_voice_clone(
                 text=text,
                 language="Chinese",
                 voice_clone_prompt=prompt,
                 non_streaming_mode=True,
                 max_new_tokens=_max_new_tokens(text),
+                **kwargs,
             )
         _release_cuda_cache()
         if not wavs:
             raise RuntimeError("Qwen3-TTS 返回空音频")
         return self._post(np.asarray(wavs[0], dtype=np.float32), int(sr), sample_rate, speed)
 
-    def _synth_custom(self, text: str, voice: VoiceAsset, speed: float, sample_rate: int) -> np.ndarray:
+    def _synth_custom(
+        self,
+        text: str,
+        voice: VoiceAsset,
+        speed: float,
+        sample_rate: int,
+        sampling: SamplingParams | dict | None = None,
+    ) -> np.ndarray:
         model = self._load("custom")
         design = voice.design or {}
         speaker = design.get("speaker")
         instruct = design.get("instruct") or ""
+        params = _sampling(sampling)
+        kwargs = _generation_kwargs(params)
+        _ensure_vram_headroom(_env_int("NOVEL_TTS_VRAM_FLOOR_MB", 512), context="合成")
         with _LOCK, _no_gc():
+            _apply_seed(params)
             wavs, sr = model.generate_custom_voice(
                 text=text,
                 speaker=speaker,
@@ -435,18 +854,26 @@ class Qwen3TTSEngine(TTSEngine):
                 instruct=instruct or None,
                 non_streaming_mode=True,
                 max_new_tokens=_max_new_tokens(text),
+                **kwargs,
             )
         _release_cuda_cache()
         if not wavs:
             raise RuntimeError("Qwen3-TTS 返回空音频")
         return self._post(np.asarray(wavs[0], dtype=np.float32), int(sr), sample_rate, speed)
 
-    def synthesize(self, text: str, voice: VoiceAsset, speed: float = 1.0, sample_rate: int = 24000) -> np.ndarray:
+    def synthesize(
+        self,
+        text: str,
+        voice: VoiceAsset,
+        speed: float = 1.0,
+        sample_rate: int = 24000,
+        sampling: SamplingParams | dict | None = None,
+    ) -> np.ndarray:
         design = voice.design or {}
         if design.get("speaker") and custom_available():
-            return self._synth_custom(text, voice, speed, sample_rate)
+            return self._synth_custom(text, voice, speed, sample_rate, sampling)
         if base_present():
-            return self._synth_clone(text, voice, speed, sample_rate)
+            return self._synth_clone(text, voice, speed, sample_rate, sampling)
         if custom_available():
             # 没有克隆模型，但有 CustomVoice：用默认 speaker 兜底
             fallback = VoiceAsset(
@@ -456,7 +883,7 @@ class Qwen3TTSEngine(TTSEngine):
                 attributes=voice.attributes,
                 design={**(design or {}), "speaker": design.get("speaker") or "Serena"},
             )
-            return self._synth_custom(text, fallback, speed, sample_rate)
+            return self._synth_custom(text, fallback, speed, sample_rate, sampling)
         raise RuntimeError("Qwen3-TTS 模型未就绪")
 
     def synthesize_batch(
@@ -464,13 +891,14 @@ class Qwen3TTSEngine(TTSEngine):
         jobs: list[tuple[str, VoiceAsset]],
         speed: float = 1.0,
         sample_rate: int = 24000,
+        sampling: SamplingParams | dict | None = None,
     ) -> list[np.ndarray]:
         """批量合成：CustomVoice 一次前向生成多条，GPU 利用率远高于串行。"""
         if not jobs:
             return []
         if len(jobs) == 1:
             text, voice = jobs[0]
-            return [self.synthesize(text, voice, speed=speed, sample_rate=sample_rate)]
+            return [self.synthesize(text, voice, speed=speed, sample_rate=sample_rate, sampling=sampling)]
 
         custom_ok = custom_available() and all((v.design or {}).get("speaker") for _, v in jobs)
         if custom_ok:
@@ -478,15 +906,32 @@ class Qwen3TTSEngine(TTSEngine):
             texts = [t for t, _ in jobs]
             speakers = [(v.design or {}).get("speaker") for _, v in jobs]
             instructs = [(v.design or {}).get("instruct") or "" for _, v in jobs]
-            max_tokens = max(_max_new_tokens(t) for t in texts)
-            with _LOCK, _no_gc():
-                wavs, sr = model.generate_custom_voice(
-                    text=texts,
-                    speaker=speakers,
-                    language=["Chinese"] * len(texts),
-                    instruct=instructs if any(instructs) else None,
+            max_tokens = [_max_new_tokens(t) for t in texts]
+            params = _sampling(sampling)
+            kwargs = _generation_kwargs(params)
+
+            def _call_custom(indices: list[int]):
+                sub_texts = [texts[i] for i in indices]
+                sub_speakers = [speakers[i] for i in indices]
+                sub_instructs = [instructs[i] for i in indices]
+                return model.generate_custom_voice(
+                    text=sub_texts,
+                    speaker=sub_speakers,
+                    language=["Chinese"] * len(sub_texts),
+                    instruct=sub_instructs if any(sub_instructs) else None,
                     non_streaming_mode=True,
-                    max_new_tokens=max_tokens,
+                    max_new_tokens=max(max_tokens[i] for i in indices),
+                    **kwargs,
+                )
+
+            _release_cuda_cache()
+            with _LOCK, _no_gc():
+                _apply_seed(params)
+                wavs, sr = _run_chunked_batches(
+                    model,
+                    len(texts),
+                    lambda i: max_tokens[i],
+                    _call_custom,
                 )
             _release_cuda_cache()
             return [self._post(np.asarray(w, dtype=np.float32), int(sr), sample_rate, speed) for w in wavs]
@@ -499,18 +944,38 @@ class Qwen3TTSEngine(TTSEngine):
                 prompt = self._prompt(voice)
                 prompts.append(prompt[0] if isinstance(prompt, list) else prompt)
             texts = [t for t, _ in jobs]
-            with _LOCK, _no_gc():
-                wavs, sr = model.generate_voice_clone(
-                    text=texts,
-                    language=["Chinese"] * len(texts),
-                    voice_clone_prompt=prompts,
+            max_tokens = [_max_new_tokens(t) for t in texts]
+            params = _sampling(sampling)
+            kwargs = _generation_kwargs(params)
+
+            def _call_clone(indices: list[int]):
+                sub_texts = [texts[i] for i in indices]
+                sub_prompts = [prompts[i] for i in indices]
+                return model.generate_voice_clone(
+                    text=sub_texts,
+                    language=["Chinese"] * len(sub_texts),
+                    voice_clone_prompt=sub_prompts,
                     non_streaming_mode=True,
-                    max_new_tokens=max(_max_new_tokens(t) for t in texts),
+                    max_new_tokens=max(max_tokens[i] for i in indices),
+                    **kwargs,
+                )
+
+            _release_cuda_cache()
+            with _LOCK, _no_gc():
+                _apply_seed(params)
+                wavs, sr = _run_chunked_batches(
+                    model,
+                    len(texts),
+                    lambda i: max_tokens[i],
+                    _call_clone,
                 )
             _release_cuda_cache()
             return [self._post(np.asarray(w, dtype=np.float32), int(sr), sample_rate, speed) for w in wavs]
 
-        return [self.synthesize(text, voice, speed=speed, sample_rate=sample_rate) for text, voice in jobs]
+        return [
+            self.synthesize(text, voice, speed=speed, sample_rate=sample_rate, sampling=sampling)
+            for text, voice in jobs
+        ]
 
     def _warm_synth(self, kind: str, model) -> bool:
         """跑一次极短合成，把 codec 首次解码（约 1.7 s 的 kernel autotune）提前付掉。
@@ -550,18 +1015,33 @@ class Qwen3TTSEngine(TTSEngine):
         except Exception:
             return False
 
-    def warmup(self) -> dict[str, Any]:
+    def warmup(self, preload: str | None = None) -> dict[str, Any]:
+        """按需预热模型。
+
+        `NOVEL_TTS_PRELOAD`（或参数 preload）：
+          auto（默认）→ 只预热 CustomVoice；Base 克隆模型等第一次用到克隆音色时才加载；
+          custom/base/both/none → 显式指定；不会再把两套模型都塞进显存。
+        """
         global _WARMUP_MS
         import time as _time
 
         t0 = _time.perf_counter()
         result: dict[str, Any] = {}
-        for kind in ("base", "custom"):
+        mode = (preload if preload is not None else os.environ.get("NOVEL_TTS_PRELOAD") or "auto").strip().lower()
+        if mode in {"both", "all"}:
+            kinds = ["base", "custom"]
+        elif mode in {"base", "custom"}:
+            kinds = [mode]
+        elif mode in {"none", "off", "0"}:
+            kinds = []
+        else:  # auto：预置音色是默认用法，先只加载 CustomVoice
+            kinds = ["custom"] if custom_present() else (["base"] if base_present() else [])
+        for kind in kinds:
             if (kind == "base" and base_present()) or (kind == "custom" and custom_present()):
                 try:
-                    model = self._load(kind)
+                    self._load(kind)
                     result[kind] = True
-                    result[f"{kind}_synth"] = self._warm_synth(kind, model)
+                    result[f"{kind}_synth"] = kind in _WARMED
                 except Exception:
                     result[kind] = False
         _WARMUP_MS = int(round((_time.perf_counter() - t0) * 1000))

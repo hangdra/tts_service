@@ -24,6 +24,7 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import shutil
 import threading
@@ -35,6 +36,7 @@ from typing import Any
 
 from ..config import settings
 from ..platform import audio, paths
+from . import book_import
 from . import estimate as estimate_service
 from . import identity
 from . import synth as synth_service
@@ -935,6 +937,10 @@ def _enrich_manifest(manifest: dict, meta_chapter: dict | None = None) -> dict:
     for seg in manifest.get("segments") or []:
         if isinstance(seg, dict) and not seg.get("md5"):
             seg["md5"] = identity.sentence_md5(str(seg.get("text") or ""))
+    # 旧语料在生成时把句末停顿直接拼进了音频；新语料不再写进音频，只靠
+    # segments[].pause_after_ms 告诉消费者该停多久。旧 manifest 没有这个字段，
+    # 返回值里补成 True，消费者据此避免对旧音频重复加停顿。
+    manifest.setdefault("pause_in_audio", True)
     return manifest
 
 
@@ -1057,6 +1063,107 @@ def _active_job(book_id: str) -> dict | None:
         return _public_job(job) if job is not None else None
 
 
+def active_job() -> dict | None:
+    """全局当前正在运行的合成任务（附带书信息），没有则 None。
+
+    页面刷新或重新打开后用它接上进度，并允许停止当前任务。
+    """
+    with _JOBS_LOCK:
+        job = next((j for j in _JOBS.values() if j.get("status") == "running"), None)
+        if job is None:
+            return None
+        out = _public_job(job)
+    book_id = str(out.get("book_id") or "")
+    if book_id:
+        meta = _read_book(book_id)
+        if meta:
+            out["book_name"] = meta.get("name", "")
+    out["profile"] = _job_profile_id(out)
+    return out
+
+
+def _job_profile_id(job: dict) -> str:
+    """任务使用的语料类型（新任务直接记录；旧任务用 format + bitrate 反推）。"""
+    profile_id = str(job.get("profile") or "").strip()
+    if profile_id and audio.reader_profile(profile_id) is not None:
+        return profile_id
+    fmt = str(job.get("format") or "").strip()
+    if fmt:
+        try:
+            resolved = audio.resolve_profile(
+                fmt, job.get("bitrate"), default=audio.DEFAULT_READER_PROFILE
+            )
+            return str(resolved.get("id") or "")
+        except ValueError:
+            pass
+    return profile_id
+
+
+def last_task() -> dict | None:
+    """最近一次合成任务使用的音色与语料类型（含磁盘上保存的历史任务）。"""
+    candidates: list[tuple[str, str, dict, str]] = []
+    for book_id in list((_load_index().get("books") or {})):
+        try:
+            data = _load_voices(book_id)
+        except Exception:  # noqa: BLE001
+            continue
+        try:
+            meta = _read_book(book_id) or {}
+        except Exception:  # noqa: BLE001
+            meta = {}
+        book_name = str(meta.get("name") or "")
+        for variant in (data.get("voices") or {}):
+            try:
+                fp = _variant_dir(book_id, variant) / _JOB_FILE
+            except (FileNotFoundError, ValueError, OSError):
+                continue
+            if not fp.is_file():
+                continue
+            try:
+                job = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(job, dict):
+                continue
+            ts = str(
+                job.get("updated_at")
+                or job.get("started_at")
+                or job.get("finished_at")
+                or ""
+            )
+            if ts:
+                candidates.append((ts, book_id, job, book_name))
+    with _JOBS_LOCK:
+        memory_jobs = list(_JOBS.items())
+    for book_id, job in memory_jobs:
+        if not isinstance(job, dict):
+            continue
+        ts = str(job.get("updated_at") or job.get("started_at") or "")
+        if not ts:
+            continue
+        try:
+            meta = _read_book(book_id) or {}
+        except Exception:  # noqa: BLE001
+            meta = {}
+        candidates.append((ts, book_id, _public_job(job), str(meta.get("name") or "")))
+    if not candidates:
+        return None
+    ts, book_id, job, book_name = max(candidates, key=lambda item: (item[0], item[1]))
+    return {
+        "book_id": book_id,
+        "book_name": book_name or book_id,
+        "voice_id": str(job.get("voice_id") or ""),
+        "voice_name": str(job.get("voice_name") or ""),
+        "variant_id": str(job.get("variant_id") or ""),
+        "speed": float(job.get("speed") or 1.0),
+        "profile": _job_profile_id(job),
+        "format": str(job.get("format") or ""),
+        "bitrate": int(job.get("bitrate") or 0),
+        "status": str(job.get("status") or ""),
+        "updated_at": ts,
+    }
+
+
 def job_state(book_id: str, variant: str | None = None) -> dict | None:
     with _JOBS_LOCK:
         job = _JOBS.get(book_id)
@@ -1166,6 +1273,20 @@ def start_job(
     engine_name = (engine or voice.engine_hint or "").strip() or None
     variant = variant_id_for(voice.voice_id, speed)
 
+    # 显存已经低于硬安全线时不再开始新任务，避免把显存打满后整机卡死。
+    if (engine_name or "").lower().startswith("qwen3tts"):
+        try:
+            from ..engines.qwen3tts import vram_info  # noqa: PLC0415
+
+            info = vram_info()
+        except Exception:  # noqa: BLE001
+            info = {}
+        if info.get("available") and info.get("level") == "critical":
+            raise RuntimeError(
+                f"显存不足（空闲 {info.get('free_mb')} MiB，安全线 {info.get('floor_mb')} MiB），"
+                "请先关闭占用显存的程序或重启服务后再开始合成"
+            )
+
     with _JOBS_LOCK:
         running = _JOBS.get(book_id)
         if running is not None and running.get("status") == "running":
@@ -1200,6 +1321,22 @@ def start_job(
                     entry["engine"] = engine_name
             view = _with_chunk_sentences(meta, entry)
             tasks, skipped = _build_tasks(book_id, view, variant, order, overwrite)
+            chunk_sentences = int(view.get("__chunk_sentences") or _chunk_sentences_default())
+            total_chars = 0
+            for index in order:
+                chapter_meta = (meta.get("chapters") or {}).get(str(index)) or {}
+                total_chars += sum(
+                    len(sentence) for sentence in (chapter_meta.get("sentences") or [])
+                )
+            pending_chars = 0
+            for chapter, chunk in tasks:
+                chapter_meta = (meta.get("chapters") or {}).get(str(chapter)) or {}
+                sentences = chapter_meta.get("sentences") or []
+                first = chunk * chunk_sentences
+                pending_chars += sum(
+                    len(sentence)
+                    for sentence in sentences[first : first + chunk_sentences]
+                )
             job: dict[str, Any] = {
                 "book_id": book_id,
                 "variant_id": variant,
@@ -1212,10 +1349,13 @@ def start_job(
                 "format": output_profile["format"],
                 "ext": output_profile["ext"],
                 "bitrate": int(output_profile.get("bitrate") or 0),
+                "profile": str(output_profile.get("id") or ""),
                 "format_label": output_profile["label"],
                 "order": order,
                 "total": len(tasks),
                 "done": 0,
+                "total_chars": total_chars,
+                "done_chars": max(0, total_chars - pending_chars),
                 "skipped": skipped,
                 "done_chapters": 0,
                 "total_chapters": len(order),
@@ -1278,6 +1418,20 @@ def start_job(
             raise
 
 
+def _reader_group_sentences() -> int:
+    """一次引擎调用合并多少句（跨块）。默认按批大小放大句子池，便于按长度分桶。"""
+    raw = (os.environ.get("NOVEL_TTS_READER_GROUP_SENTENCES") or "").strip()
+    if raw:
+        try:
+            return max(1, min(512, int(raw)))
+        except ValueError:
+            pass
+    # 每个句池完成就落盘一批块，池子太大时一旦中途出错/卡住会丢掉整池进度，
+    # 页面上的「已合成」也长时间不动。默认 2×批大小（批 32 → 约 70 句/池），
+    # 仍能按长度排序吃满 GPU，同时每隔几十秒就有阶段性落盘。
+    return max(16, min(256, int(getattr(settings, "batch_size", 6)) * 2))
+
+
 def _run_job(
     book_id: str,
     variant: str,
@@ -1294,6 +1448,90 @@ def _run_job(
     chunk_sentences = max(1, int(chunk_sentences or _chunk_sentences_default()))
     output_profile = output_profile or reader_profile()
     ready_chapters: set[int] = set()
+    status = "running"
+    message = ""
+    # Opus 编码 + 写盘放到单独的写手线程：主线程把合成结果塞进有界队列后立刻开始
+    # 下一批合成，不再等 ffmpeg 编码和磁盘写入；写盘跟不上时队列满会自动反向限流。
+    write_queue: queue.Queue = queue.Queue(maxsize=32)
+    writer_errors: list[BaseException] = []
+    writer_failed = threading.Event()
+
+    def _save_worker() -> None:
+        while True:
+            item = write_queue.get()
+            try:
+                if item is None:
+                    return
+                if writer_failed.is_set():
+                    continue
+                (chapter, chunk, first, sentences, meta_chapter), result = item
+                try:
+                    with _JOBS_LOCK:
+                        job["saving"] = {
+                            "chapter": chapter,
+                            "chunk": chunk,
+                            "title": meta_chapter.get("title", ""),
+                        }
+                        job["updated_at"] = now_iso()
+                    manifest = _save_chunk(
+                        book_id,
+                        variant,
+                        meta,
+                        chapter,
+                        chunk,
+                        first,
+                        sentences,
+                        result,
+                        voice,
+                        speed,
+                        chunk_sentences,
+                        output_profile=output_profile,
+                    )
+                    try:
+                        estimate_service.record_manifest(manifest)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    chapter_row = _chapter_status(
+                        book_id,
+                        variant,
+                        _with_chunk_sentences(meta, {"chunk_sentences": chunk_sentences}),
+                        chapter,
+                        meta_chapter,
+                    )
+                    with _JOBS_LOCK:
+                        if chapter_row["ready"] and chapter not in ready_chapters:
+                            ready_chapters.add(chapter)
+                            job["done_chapters"] = len(ready_chapters)
+                        job["done"] = int(job.get("done", 0)) + 1
+                        job["done_chars"] = int(job.get("done_chars", 0)) + sum(
+                            len(sentence) for sentence in sentences
+                        )
+                        job["last_elapsed_ms"] = result.elapsed_ms
+                        job["saving"] = None
+                        job["updated_at"] = now_iso()
+                        _save_job(book_id, variant, job)
+                except BaseException as exc:  # noqa: BLE001  写盘失败交给主线程报告
+                    if not writer_failed.is_set():
+                        writer_errors.append(exc)
+                        writer_failed.set()
+                    with _JOBS_LOCK:
+                        job["saving"] = None
+            finally:
+                write_queue.task_done()
+
+    writer = threading.Thread(
+        target=_save_worker,
+        name=f"reader-save-{book_id}-{variant}",
+        daemon=True,
+    )
+    writer.start()
+
+    def _fail_if_writer_failed() -> None:
+        if writer_failed.is_set():
+            if writer_errors:
+                raise writer_errors[0]
+            raise RuntimeError("写入朗读语料失败")
+
     try:
         # 第一次用这个音色（或这个语速/引擎）生成时，先扫历史；没有历史耗时样本
         # 就执行一次很短的合成评估，后续预估接口和消费者都能立刻拿到较准的系数。
@@ -1307,29 +1545,68 @@ def _run_job(
             )
         except Exception:  # noqa: BLE001  评估失败不能阻断正常生成
             pass
-        for chapter, chunk in tasks:
+        group_target = _reader_group_sentences()
+        task_index = 0
+        stopped = False
+        # 第一个块单独先合成：首块音频几秒内就能落盘试听，不必等整个 ~200 句
+        # 的合并批（要几十秒）合成完。之后的块照常合并吃满批，总时间基本不变。
+        first_batch = True
+        while task_index < len(tasks):
+            _fail_if_writer_failed()
             if locate(book_id) is None:
-                job["status"] = "stopped"
-                job["message"] = "读音数据目录已删除"
+                stopped = True
+                message = "读音数据目录已删除"
                 break
             if event.is_set():
-                job["status"] = "stopped"
-                job["message"] = "已停止"
+                stopped = True
+                message = "已停止"
                 break
-            meta_chapter = (meta.get("chapters") or {}).get(str(chapter))
-            if not meta_chapter:
+            # 把相邻的多个块并成一次引擎调用：块文件仍按原粒度落盘，但 GPU 能在一个
+            # 大句池里按长度分桶、把批吃满（批 32 下比逐块 10 句快近一倍）。
+            batch: list[tuple[int, int, int, list[str], dict]] = []
+            batch_sentences = 0
+            while task_index < len(tasks) and (not batch or batch_sentences < group_target):
+                chapter, chunk = tasks[task_index]
+                task_index += 1
+                meta_chapter = (meta.get("chapters") or {}).get(str(chapter))
+                if not meta_chapter:
+                    continue
+                first = chunk * chunk_sentences
+                sentences = (meta_chapter.get("sentences") or [])[first : first + chunk_sentences]
+                if not sentences:
+                    continue
+                batch.append((chapter, chunk, first, sentences, meta_chapter))
+                batch_sentences += len(sentences)
+                if first_batch:
+                    break
+            if not batch:
                 continue
-            first = chunk * chunk_sentences
-            sentences = (meta_chapter.get("sentences") or [])[first : first + chunk_sentences]
-            if not sentences:
-                continue
-            job["current"] = {"chapter": chapter, "chunk": chunk, "title": meta_chapter.get("title", "")}
-            job["current_title"] = meta_chapter.get("title", "")
-            job["updated_at"] = now_iso()
-            _save_job(book_id, variant, job)
+            first_batch = False
+            head_chapter, head_chunk, _head_first, _head_sentences, head_meta = batch[0]
+            with _JOBS_LOCK:
+                job["current"] = {
+                    "chapter": head_chapter,
+                    "chunk": head_chunk,
+                    "title": head_meta.get("title", ""),
+                }
+                job["current_title"] = head_meta.get("title", "")
+                job["updated_at"] = now_iso()
+                _save_job(book_id, variant, job)
 
-            result = synth_service.synthesize_sentences(
-                sentences,
+            def _batch_progress(done_units: int, total_units: int) -> None:
+                # 跨块合并后一次引擎调用可能几百句、要几十秒；把批内进度写进
+                # job，页面轮询时就能看到"当前批已合成 x/y 句"而不是数字不动。
+                with _JOBS_LOCK:
+                    job["batch"] = {
+                        "done": int(done_units),
+                        "total": int(total_units),
+                        "chunks": len(batch),
+                    }
+                    job["updated_at"] = now_iso()
+                    _save_job(book_id, variant, job)
+
+            results = synth_service.synthesize_groups(
+                [entry[3] for entry in batch],
                 voice,
                 speed=speed,
                 engine_name=engine_name,
@@ -1337,50 +1614,46 @@ def _run_job(
                 # 块文件本身就是持久化结果（带文本哈希校验），默认不再往合成缓存里
                 # 复制一份：同一段音频存两遍，等于把体积直接翻倍。
                 use_cache=settings.reader_use_cache,
+                progress=_batch_progress,
             )
-            manifest = _save_chunk(
-                book_id,
-                variant,
-                meta,
-                chapter,
-                chunk,
-                first,
-                sentences,
-                result,
-                voice,
-                speed,
-                chunk_sentences,
-                output_profile=output_profile,
-            )
-            try:
-                estimate_service.record_manifest(manifest)
-            except Exception:  # noqa: BLE001
-                pass
-            job["done"] = int(job.get("done", 0)) + 1
-            job["last_elapsed_ms"] = result.elapsed_ms
-            job["updated_at"] = now_iso()
-
-            chapter_row = _chapter_status(
-                book_id, variant, _with_chunk_sentences(meta, {"chunk_sentences": chunk_sentences}),
-                chapter, meta_chapter,
-            )
-            if chapter_row["ready"] and chapter not in ready_chapters:
-                ready_chapters.add(chapter)
-                job["done_chapters"] = len(ready_chapters)
-            _save_job(book_id, variant, job)
+            with _JOBS_LOCK:
+                job.pop("batch", None)
+                job["updated_at"] = now_iso()
+            _fail_if_writer_failed()
+            for (chapter, chunk, first, sentences, meta_chapter), result in zip(batch, results):
+                _fail_if_writer_failed()
+                write_queue.put(((chapter, chunk, first, sentences, meta_chapter), result))
+        if stopped:
+            status = "stopped"
         else:
-            job["status"] = "done"
-            job["message"] = "已全部生成"
+            status = "done"
+            message = "已全部生成"
     except Exception as exc:  # noqa: BLE001  任务线程不能把异常吞掉，必须报告给页面
-        job["status"] = "error"
-        job["message"] = f"{type(exc).__name__}: {exc}"[:500]
+        status = "error"
+        message = f"{type(exc).__name__}: {exc}"[:500]
     finally:
-        job["current"] = None
-        job["updated_at"] = now_iso()
-        job["finished_at"] = now_iso()
-        job.pop("stop_event", None)
-        _save_job(book_id, variant, job)
         with _JOBS_LOCK:
+            job["current"] = None
+            job.pop("batch", None)
+        # 收尾写盘线程：把已经合成的块都写完（失败时写手会丢弃剩余项并退出），
+        # 任务在写盘全部结束前保持 running，删除语料不会和写盘抢同一个目录。
+        write_queue.put(None)
+        write_queue.join()
+        writer.join(timeout=5.0)
+        if writer_failed.is_set() and status != "error":
+            err = writer_errors[0] if writer_errors else RuntimeError("写入朗读语料失败")
+            status = "error"
+            message = f"{type(err).__name__}: {err}"[:500]
+        with _JOBS_LOCK:
+            job["saving"] = None
+            job["status"] = status
+            job["message"] = message
+            job["current"] = None
+            job.pop("batch", None)
+            job["updated_at"] = now_iso()
+            job["finished_at"] = now_iso()
+            job.pop("stop_event", None)
+            _save_job(book_id, variant, job)
             _JOBS[book_id] = job
         if _GEN_LOCK.locked():
             try:
@@ -1464,6 +1737,7 @@ def _save_chunk(
         "voice_name": voice.name,
         "speed": float(speed),
         "created_at": now_iso(),
+        "pause_in_audio": False,
         "segments": segments,
     }
     _atomic_write_json(chunk_manifest_path(book_id, variant, chapter, chunk), manifest)
@@ -1629,6 +1903,159 @@ def register(
     if is_new:
         _register_index(book_id, directory, meta.get("name") or name)
     return status(book_id) or {}
+
+
+def _safe_novel_filename(filename: str) -> str:
+    base = Path(str(filename or "").replace("\\", "/")).name.strip() or "book.txt"
+    suffix = Path(base).suffix.lower()
+    if suffix not in _NOVEL_EXTS:
+        suffix = ".txt"
+    stem = re.sub(r"[^\w\u3400-\u9fff .-]+", "_", Path(base).stem).strip(" .") or "book"
+    return stem[:80] + suffix
+
+
+def _find_book_by_signature(
+    book_md5: str, file_md5: str = "", text_md5: str = ""
+) -> tuple[str, dict, str] | None:
+    """在已收录的书里按整本书签名找匹配：book_md5 > file_md5 > text_md5。"""
+    wanted = (
+        ("md5", "book_md5", str(book_md5 or "").strip().lower()),
+        ("file_md5", "file_md5", str(file_md5 or "").strip().lower()),
+        ("text_md5", "text_md5", str(text_md5 or "").strip().lower()),
+    )
+    if not any(value for _field, _matched_by, value in wanted):
+        return None
+    best_key: tuple[int, str] | None = None
+    best: tuple[str, dict, str] | None = None
+    for candidate_id in list((_load_index().get("books") or {})):
+        meta = _read_book(candidate_id)
+        if not meta:
+            continue
+        meta = _ensure_identity(candidate_id, meta)
+        for priority, (field, matched_by, value) in enumerate(wanted):
+            if not value or str(meta.get(field) or "").strip().lower() != value:
+                continue
+            # 同一本书命中多个签名时取最强签名；跨书同分时取最近更新的。
+            key = (len(wanted) - priority, str(meta.get("updated_at") or ""))
+            if best_key is None or key > best_key:
+                best_key = key
+                best = (candidate_id, meta, matched_by)
+            break
+    return best
+
+
+def import_text_book(
+    filename: str,
+    data: bytes,
+    *,
+    name: str | None = None,
+) -> dict:
+    """上传一份 TXT：解析分章；命中已收录书的签名则复用，否则保存并登记。"""
+    raw = bytes(data or b"")
+    if not raw:
+        raise ValueError("TXT 文件内容为空")
+    text = book_import.decode_book_text(raw)
+    if not text.strip():
+        raise ValueError("TXT 文件没有可读文本")
+    parsed = book_import.parse_book(text)
+    chapters = book_import.chapters_for_register(parsed)
+    if not chapters:
+        raise ValueError("没有解析出任何章节")
+    book_name = str(name or Path(str(filename or "")).stem or "未命名").strip() or "未命名"
+    book_id = book_import.book_id_for(book_name, parsed.get("chapters") or [])
+
+    sentences_by_index = {
+        str(item["index"]): {"sentences": item["sentences"]} for item in chapters
+    }
+    content_md5 = identity.book_md5(sentences_by_index)
+    raw_md5 = hashlib.md5(raw).hexdigest()
+    text_md5 = identity.text_md5(identity.normalize_text(decode_text_bytes(raw)))
+
+    # 新上传内容与已收录电子书签名一致：直接按那本书处理，不再重复保存/登记。
+    matched = _find_book_by_signature(content_md5, raw_md5, text_md5)
+    if matched is not None:
+        matched_id, matched_meta, matched_by = matched
+        payload = status(matched_id) or {}
+        source = matched_meta.get("source")
+        source_path = source.get("path") if isinstance(source, dict) else ""
+        payload.update(
+            {
+                "imported": False,
+                "reused": True,
+                "matched": True,
+                "matched_by": matched_by,
+                "file": str(source_path or ""),
+                "message": (
+                    f"上传的电子书与已收录的《{matched_meta.get('name') or matched_id}》"
+                    f"签名一致（{matched_by}），按已收录电子书处理"
+                ),
+            }
+        )
+        return payload
+
+    novels_dir = paths.data_dir() / "novels"
+    novels_dir.mkdir(parents=True, exist_ok=True)
+    safe = _safe_novel_filename(filename)
+    target = novels_dir / safe
+    if target.exists() and target.read_bytes() != raw:
+        stem, suffix = target.stem, target.suffix
+        counter = 1
+        while target.exists() and target.read_bytes() != raw:
+            target = novels_dir / f"{stem}-{counter}{suffix}"
+            counter += 1
+    if not target.exists():
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, target)
+
+    # 同一书 ID 但内容不同时不能覆盖旧书（例如同名不同版本）
+    existing = _read_book(book_id)
+    if existing and existing.get("md5") and existing.get("md5") != content_md5:
+        book_id = (book_id + "_" + content_md5[:8])[:80]
+
+    # 整本书可能超过单次登记上限，按服务端限制分批幂等合并。
+    batches: list[list[dict]] = []
+    current: list[dict] = []
+    batch_sentences = 0
+    batch_chars = 0
+    for chapter in chapters:
+        sentences = chapter.get("sentences") or []
+        sentence_count = len(sentences)
+        char_count = sum(len(text) for text in sentences)
+        if (sentence_count > _MAX_SENTENCES_PER_REQUEST
+                or char_count > _MAX_CHARS_PER_REQUEST):
+            raise ValueError(
+                f"章节「{chapter.get('title') or chapter.get('index')}」过大，"
+                "请拆分章节后再上传"
+            )
+        if current and (
+            batch_sentences + sentence_count > _MAX_SENTENCES_PER_REQUEST
+            or batch_chars + char_count > _MAX_CHARS_PER_REQUEST
+        ):
+            batches.append(current)
+            current = []
+            batch_sentences = 0
+            batch_chars = 0
+        current.append(chapter)
+        batch_sentences += sentence_count
+        batch_chars += char_count
+    if current:
+        batches.append(current)
+
+    status_payload: dict = {}
+    for batch in batches:
+        status_payload = register(
+            book_id,
+            book_name,
+            batch,
+            total=len(chapters),
+            source_novel_id=_novel_id(target),
+        )
+    status_payload["file"] = str(target)
+    status_payload["imported"] = True
+    status_payload["reused"] = False
+    status_payload["matched"] = False
+    return status_payload
 
 
 _STATS_LOCK = threading.RLock()
@@ -2863,6 +3290,211 @@ def delete_book(book_id: str) -> None:
             _STATS_CACHE.pop(key, None)
     with _JOBS_LOCK:
         _JOBS.pop(book_id, None)
+
+
+# --------------------------------------------------------------------------- #
+# 后台「语料管理」：电子书 → AI 音色版本 → 章节（只读汇总 + 多选删除）
+# --------------------------------------------------------------------------- #
+def _corpus_voice_summary(book_id: str, variant: str, entry: dict, meta: dict) -> dict:
+    stats = variant_stats(book_id, variant, meta, entry)
+    return {
+        "variant_id": variant,
+        "voice_id": entry.get("voice_id", ""),
+        "voice_name": entry.get("voice_name", ""),
+        "speed": float(entry.get("speed") or 1.0),
+        "engine": entry.get("engine", ""),
+        "total_chapters": stats["total_chapters"],
+        "done_chapters": stats["done_chapters"],
+        "chunks_done": stats["chunks_done"],
+        "chunks_total": stats["chunks_total"],
+        "bytes": stats["bytes"],
+        "duration_ms": stats["duration_ms"],
+        "created_at": entry.get("created_at", ""),
+        "updated_at": entry.get("updated_at", ""),
+    }
+
+
+def corpus_overview() -> list[dict]:
+    """后台「语料管理」：列出已登记电子书及其各 AI 音色版本的已生成语料汇总。"""
+    items: list[dict] = []
+    for book in list_books():
+        book_id = book["book_id"]
+        meta = _read_book(book_id) or {}
+        data = _load_voices(book_id)
+        entries = data.get("voices") or {}
+        if not entries:
+            continue
+        default = str(data.get("default") or "")
+        voices: list[dict] = []
+        for variant, entry in entries.items():
+            summary = _corpus_voice_summary(book_id, variant, entry, meta)
+            summary["default"] = variant == default
+            voices.append(summary)
+        voices.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+        voices.sort(key=lambda item: not item.get("default"))
+        job = _active_job(book_id)
+        items.append(
+            {
+                "book_id": book_id,
+                "name": book.get("name", "") or meta.get("name", ""),
+                "md5": book.get("md5", "") or meta.get("md5", ""),
+                "total": int(meta.get("total") or book.get("total") or 0),
+                "storage_dir": book.get("storage_dir", ""),
+                "voices": voices,
+                "voice_count": len(voices),
+                "chunks_done": sum(int(voice["chunks_done"]) for voice in voices),
+                "bytes": sum(int(voice["bytes"]) for voice in voices),
+                "duration_ms": sum(int(voice["duration_ms"]) for voice in voices),
+                "generating": bool(job and job.get("status") == "running"),
+                "updated_at": book.get("updated_at", "")
+                or max((str(voice.get("updated_at") or "") for voice in voices), default=""),
+            }
+        )
+    items.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+    return items
+
+
+def corpus_detail(book_id: str) -> dict:
+    """后台「语料管理」：一本书的章节列表、AI 音色版本与逐章语料分布。"""
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    meta = _ensure_identity(book_id, meta)
+    directory = locate(book_id)
+    data = _load_voices(book_id)
+    entries = data.get("voices") or {}
+    default = str(data.get("default") or "")
+    meta_chapters = meta.get("chapters") or {}
+    chapters: list[dict] = []
+    for raw_index in sorted(meta_chapters, key=lambda x: int(x)):
+        chapter = meta_chapters[raw_index]
+        chapters.append(
+            {
+                "index": int(chapter.get("index", raw_index)),
+                "title": chapter.get("title", ""),
+                "md5": chapter.get("md5", ""),
+                "chars": int(chapter.get("chars", 0)),
+                "sentences": len(chapter.get("sentences") or []),
+            }
+        )
+    voices: list[dict] = []
+    for variant, entry in entries.items():
+        summary = _corpus_voice_summary(book_id, variant, entry, meta)
+        stats = variant_stats(book_id, variant, meta, entry)
+        cells: dict[str, dict] = {}
+        for row in stats["chapters"]:
+            if int(row.get("chunks_done") or 0) <= 0:
+                continue
+            cells[str(row["index"])] = {
+                "chunks_done": row["chunks_done"],
+                "chunks_total": row["chunks_total"],
+                "ready": row["ready"],
+                "bytes": row["bytes"],
+                "duration_ms": row["duration_ms"],
+            }
+        summary["default"] = variant == default
+        summary["chunk_sentences"] = stats["chunk_sentences"]
+        summary["chapters"] = cells
+        voices.append(summary)
+    voices.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+    voices.sort(key=lambda item: not item.get("default"))
+    job = _active_job(book_id)
+    return {
+        "book_id": book_id,
+        "name": meta.get("name", ""),
+        "md5": meta.get("md5", ""),
+        "total": int(meta.get("total") or len(chapters)),
+        "storage_dir": str(directory) if directory else "",
+        "chapters": chapters,
+        "voices": voices,
+        "active_job": job,
+        "generating": bool(job and job.get("status") == "running"),
+    }
+
+
+def delete_corpus(
+    book_id: str, voices: list[str], chapters: list[int] | None = None
+) -> dict:
+    """后台「语料管理」：删除所选音色版本在所选章节下的朗读语料。
+
+    - ``chapters`` 为 None：删除所选音色版本的整套语料（等同删音色版本）；
+    - ``chapters`` 覆盖这本书的全部已登记章节时同样按整套语料删除；
+    - 否则只删除这些章节在所选音色下的块文件与汇总。
+
+    返回实际删掉的章节·音色条目数、块数与释放的字节数。
+    """
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    wanted: list[str] = []
+    for raw in voices or []:
+        variant = validate_variant(str(raw))
+        if variant not in wanted:
+            wanted.append(variant)
+    if not wanted:
+        raise ValueError("请先勾选要删除的音色")
+    data = _load_voices(book_id)
+    entries = data.get("voices") or {}
+    missing = [variant for variant in wanted if variant not in entries]
+    if missing:
+        raise FileNotFoundError(f"没有这个音色版本: {', '.join(missing)}")
+    book_chapters = {int(index) for index in (meta.get("chapters") or {})}
+    selected: set[int] = set()
+    if chapters is not None:
+        for raw in chapters:
+            try:
+                index = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"非法章节下标: {raw}") from exc
+            if index not in book_chapters:
+                raise FileNotFoundError(f"没有第 {index} 章")
+            selected.add(index)
+        if not selected:
+            raise ValueError("请先勾选要删除的章节")
+    whole_voice = chapters is None or selected >= book_chapters
+    variant_set = set(wanted)
+    with _JOBS_LOCK:
+        job = _JOBS.get(book_id)
+        if (
+            job is not None
+            and job.get("status") == "running"
+            and str(job.get("variant_id") or "") in variant_set
+        ):
+            raise RuntimeError("所选音色正在生成，等当前块合成完再删除")
+    stats_by_variant = {
+        variant: variant_stats(book_id, variant, meta, entries.get(variant) or {})
+        for variant in wanted
+    }
+    deleted_chapters = 0
+    deleted_chunks = 0
+    freed_bytes = 0
+    for variant in wanted:
+        for row in stats_by_variant[variant]["chapters"]:
+            index = int(row["index"])
+            if whole_voice or index in selected:
+                if int(row.get("chunks_done") or 0) > 0:
+                    deleted_chapters += 1
+                    deleted_chunks += int(row.get("chunks_done") or 0)
+                    freed_bytes += int(row.get("bytes") or 0)
+    if whole_voice:
+        for variant in wanted:
+            delete_variant(book_id, variant)
+    else:
+        for variant in wanted:
+            for row in stats_by_variant[variant]["chapters"]:
+                index = int(row["index"])
+                if index in selected and int(row.get("chunks_done") or 0) > 0:
+                    delete_chapter(book_id, index, variant)
+    return {
+        "book_id": book_id,
+        "scope": "voices" if whole_voice else "chapters",
+        "deleted_variants": wanted if whole_voice else [],
+        "deleted_chapters": deleted_chapters,
+        "deleted_chunks": deleted_chunks,
+        "freed_bytes": freed_bytes,
+    }
 
 
 def _estimate_voice(voice_ref: str | None):

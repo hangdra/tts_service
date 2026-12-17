@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,6 +24,35 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+def _default_batch_size() -> int:
+    """按显存自动选默认批大小；显式 NOVEL_TTS_BATCH_SIZE 优先。
+
+    与 scripts/fast.ps1 的档位保持一致，但读取 nvidia-smi 而不是 import torch，
+    保持主服务不加载 torch 的约束。没有 NVIDIA GPU / 查询失败时回退旧的默认 6。
+    """
+    raw = os.environ.get("NOVEL_TTS_BATCH_SIZE")
+    if raw not in (None, ""):
+        return max(1, min(32, _env_int("NOVEL_TTS_BATCH_SIZE", 6)))
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        ).stdout
+        line = next((row.strip() for row in out.splitlines() if row.strip()), "")
+        vram_mb = int(float(line))
+    except Exception:  # noqa: BLE001
+        return 6
+    if vram_mb >= 14000:
+        return 32
+    if vram_mb >= 10000:
+        return 16
+    if vram_mb >= 8000:
+        return 8
+    return 6
+
+
 @dataclass(frozen=True)
 class Settings:
     # 默认监听所有网卡：局域网其它机器（如 http://192.168.0.120:8787/）才能访问。
@@ -34,7 +64,9 @@ class Settings:
     max_chars: int = field(default_factory=lambda: _env_int("NOVEL_TTS_MAX_CHARS", 4096))
     # 一次前向合成几句。0.6B 自回归在 Windows 上是「CPU 发射内核」瓶颈：
     # 批 4~6 的墙上时间几乎等于批 1，所以批量是这里最划算的加速手段。
-    batch_size: int = field(default_factory=lambda: max(1, min(16, _env_int("NOVEL_TTS_BATCH_SIZE", 6))))
+    # CUDA Graph 下 16 GB 卡批 32 实测仍比批 16 快（配合按长度分桶和足够图预算）。
+    # 未显式设置 NOVEL_TTS_BATCH_SIZE 时按显存自动选档（16 GB → 32）。
+    batch_size: int = field(default_factory=_default_batch_size)
     # 预生成朗读数据的落盘格式：opus(默认，约 1/17 体积) / m4a / mp3 / flac / wav。
     # 都基于 24kHz 单声道 16-bit PCM 再编码，opus 24kbps 对 TTS 语音基本无感。
     reader_format: str = field(

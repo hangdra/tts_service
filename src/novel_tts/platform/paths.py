@@ -89,6 +89,11 @@ def audio_cache_dir() -> Path:
     return data_dir() / "cache" / "audio"
 
 
+def tts_cache_dir() -> Path:
+    """句子级 SQLite 内容寻址缓存（新链路）。"""
+    return data_dir() / "cache" / "tts"
+
+
 def readaloud_dir() -> Path:
     """整本书预生成朗读数据的根目录（书在服务端有源文件时优先存到书旁边）。"""
     return data_dir() / "readaloud"
@@ -124,6 +129,7 @@ _REQUIRED = (
     models_dir,
     dict_dir,
     audio_cache_dir,
+    tts_cache_dir,
     readaloud_dir,
     logs_dir,
     run_dir,
@@ -161,6 +167,7 @@ def named_paths() -> list[tuple[str, Path]]:
         ("data", data_dir()),
         ("tmp", tmp_dir()),
         ("cache", cache_dir()),
+        ("tts_cache", tts_cache_dir()),
         ("readaloud", readaloud_dir()),
         ("models", models_dir()),
         ("voices", voices_dir()),

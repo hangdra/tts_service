@@ -36,6 +36,28 @@ def test_sample_sampling_respects_top1_when_masked():
     assert out[0, 0].item() == 4
 
 
+def test_repetition_penalty_only_penalizes_seen_tokens():
+    logits = torch.tensor([[[2.0, 1.0, -2.0]]])
+    seen = torch.tensor([[0, 2]])
+    out = qg._apply_repetition_penalty(logits, seen, 2.0)
+    assert out[0, 0, 0].item() == pytest.approx(1.0)     # 正 logit / penalty
+    assert out[0, 0, 1].item() == pytest.approx(1.0)     # 未见 token 不变
+    assert out[0, 0, 2].item() == pytest.approx(-4.0)    # 负 logit * penalty
+
+
+def test_top_k_with_repetition_penalty_can_escape_repeat():
+    logits = torch.zeros(1, 1, 3)
+    logits[0, 0, 0] = 2.0
+    logits[0, 0, 1] = 1.0
+    history = torch.tensor([[0, 0, 0]])
+    plain = qg._sample(logits, True, 1, 1.0, 1.0)
+    escaped = qg._sample(
+        logits, True, 1, 1.0, 1.0, repetition_penalty=10.0, history=history
+    )
+    assert plain[0, 0].item() == 0
+    assert escaped[0, 0].item() == 1
+
+
 def test_bucket_selection():
     g = qg.GraphTalker.__new__(qg.GraphTalker)   # 不触发 __init__ 里的模型依赖
     g.max_cache_len = 2048
@@ -109,6 +131,95 @@ def test_evict_raises_when_free_memory_is_too_low(monkeypatch):
     runner = _bare_runner({})
     with pytest.raises(qg.GraphBudgetExceeded):
         runner._evict_until_room(10, 768)
+
+
+def test_graph_cache_never_destroys_cached_graphs(monkeypatch):
+    """CUDA Graph 不能驱逐销毁（torch 2.13/CUDA 13 上销毁后 replay 会崩溃）。"""
+    class FakeGraph:
+        def __init__(self, batch, max_len):
+            self.batch = batch
+            self.max_len = max_len
+
+    runner = _bare_runner(
+        {(16, 512): FakeGraph(16, 512)},
+        {16: object()},
+    )
+    runner.max_graphs = 1
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (8 * 1024**3, 16 * 1024**3))
+    with pytest.raises(qg.GraphBudgetExceeded):
+        runner._evict_until_room(32, 768)
+    assert (16, 512) in runner._talker_graphs
+
+
+def test_stable_bucket_is_fixed_per_batch():
+    g = qg.GraphTalker.__new__(qg.GraphTalker)
+    g.max_cache_len = 2048
+    g.max_frames_total = 40000
+    assert g._stable_bucket(32) == 1024
+    assert g._stable_bucket(1) == 2048
+    # 容量只取决于批大小，不随句子长短变化
+    assert g._stable_bucket(32) == g._stable_bucket(32)
+
+
+def test_run_chunked_batches_disables_graph_on_budget(monkeypatch):
+    from novel_tts.engines import qwen3tts as qw
+
+    state = {"disabled": False}
+    monkeypatch.setattr(qw, "_graph_runner_active", lambda model: not state["disabled"])
+    monkeypatch.setattr(qw, "_graph_batch_target", lambda: 4)
+    monkeypatch.setattr(qw, "_ensure_vram_headroom", lambda *a, **k: None)
+    monkeypatch.setattr(qw, "_disable_graph", lambda model: state.__setitem__("disabled", True))
+    monkeypatch.setattr(qw, "_official_batch_limit", lambda model, max_new, count: 2)
+    calls: list[tuple[list[int], bool]] = []
+
+    def call(indices):
+        calls.append((list(indices), state["disabled"]))
+        if not state["disabled"]:
+            raise qg.GraphBudgetExceeded("显存不够")
+        return ([i for i in indices], 24000)
+
+    wavs, sr = qw._run_chunked_batches(object(), 5, lambda i: 100, call)
+    assert wavs == [0, 1, 2, 3, 4]
+    assert sr == 24000
+    assert calls[0] == ([0, 1, 2, 3], False)      # 先按固定批形状尝试图路径
+    assert state["disabled"] is True
+    assert calls[1] == ([0, 1], True)             # 图停用后按官方显存上限分片
+
+
+def test_run_chunked_batches_splits_when_graph_unavailable(monkeypatch):
+    from novel_tts.engines import qwen3tts as qw
+
+    monkeypatch.setattr(qw, "_graph_runner_active", lambda model: False)
+    monkeypatch.setattr(qw, "_ensure_vram_headroom", lambda *a, **k: None)
+    monkeypatch.setattr(qw, "_official_batch_limit", lambda model, max_new, count: 2)
+    calls: list[list[int]] = []
+
+    def call(indices):
+        calls.append(list(indices))
+        return ([i for i in indices], 24000)
+
+    wavs, sr = qw._run_chunked_batches(object(), 5, lambda i: 100, call)
+    assert wavs == [0, 1, 2, 3, 4]
+    assert sr == 24000
+    assert calls == [[0, 1], [2, 3], [4]]
+
+
+def test_run_chunked_batches_pads_graph_batch(monkeypatch):
+    from novel_tts.engines import qwen3tts as qw
+
+    monkeypatch.setattr(qw, "_graph_runner_active", lambda model: True)
+    monkeypatch.setattr(qw, "_graph_batch_target", lambda: 4)
+    monkeypatch.setattr(qw, "_ensure_vram_headroom", lambda *a, **k: None)
+    calls: list[list[int]] = []
+
+    def call(indices):
+        calls.append(list(indices))
+        return ([i for i in indices], 24000)
+
+    wavs, sr = qw._run_chunked_batches(object(), 3, lambda i: 100, call)
+    assert calls == [[0, 1, 2, 2]]                 # 补到固定批 4，只捕获一种图
+    assert wavs == [0, 1, 2]                       # 补出来的占位结果丢弃
+    assert sr == 24000
 
 
 def test_can_run_false_when_disabled():

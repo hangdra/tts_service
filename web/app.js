@@ -32,6 +32,8 @@
     formats: loadSavedFormats(),
     formatAudio: null,
     formatPlayingBtn: null,
+    markupSpec: null,
+    trainingUrl: "",
   };
 
   // 朗读调度：首组 1 句（最快出声），之后 3 句、再之后每组 6 句。
@@ -350,32 +352,12 @@
   /* ---------------- reader ---------------- */
 
   function splitSentences(text) {
-    const enders = new Set(["。", "！", "？", "!", "?", "…", "；", ";"]);
-    const closers = "”’」』）)";
-    const out = [];
-    let buf = "";
-    for (let i = 0; i < text.length; i += 1) {
-      const ch = text[i];
-      if (ch === "\n" || ch === "\r") {
-        if (buf.trim()) out.push(buf.trim());
-        buf = "";
-        continue;
-      }
-      buf += ch;
-      if (enders.has(ch)) {
-        while (i + 1 < text.length && closers.includes(text[i + 1])) {
-          i += 1;
-          buf += text[i];
-        }
-        if (buf.trim()) out.push(buf.trim());
-        buf = "";
-      } else if (buf.length >= 80 && "，,、：:".includes(ch)) {
-        if (buf.trim()) out.push(buf.trim());
-        buf = "";
-      }
+    // 分句规则统一由 web/sentence-splitter.js 提供（阅读器与后端共用同一套 R1–R7）。
+    if (window.SentenceSplitter) {
+      return window.SentenceSplitter.splitTextToStrings(text);
     }
-    if (buf.trim()) out.push(buf.trim());
-    return out.length ? out : [text.trim()];
+    // 只会在旧缓存导致脚本未加载时走到这里；退化为按换行切分，绝不拆引号内部。
+    return String(text || "").split(/\r\n|\r|\n/).map((s) => s.trim()).filter(Boolean);
   }
 
   function readerStatus(text, isError = false) {
@@ -390,7 +372,16 @@
     const res = await fetch("/v1/audio/speech", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "novel-tts", input: text, voice: voice || null, response_format: fmt.api, speed }),
+      body: JSON.stringify({
+        model: "novel-tts",
+        input: text,
+        voice: voice || null,
+        response_format: fmt.api,
+        speed,
+        // 调用方已经通过 /api/v1/tts/markup/annotate 得到标记后文本，
+        // 这里必须原样合成同一份文本，不能再让服务端换一个上下文重标。
+        auto_markup: false,
+      }),
     });
     if (!res.ok) {
       let msg = `${res.status} ${res.statusText}`;
@@ -409,6 +400,72 @@
       elapsed: Number(res.headers.get("x-tts-elapsed-ms") || Math.round(performance.now() - t0)),
       spec: fmt,
     };
+  }
+
+  /* ---------------- inline markup ---------------- */
+
+  async function annotateMarkup(text) {
+    return postJson("/api/v1/tts/markup/annotate", { text, auto_markup: true });
+  }
+
+  function markupKindLabel(sentence) {
+    if (sentence.kind === "narration") return "旁白";
+    return sentence.emotion ? "对白情绪" : "对白·自然语气";
+  }
+
+  function renderMarkupResult(result, outputSelector, detailsSelector, panelSelector) {
+    const panel = panelSelector ? $(panelSelector) : null;
+    if (panel) panel.classList.remove("hidden");
+    const output = $(outputSelector);
+    if (output) output.textContent = result.annotated_text || result.marked_text || "";
+    const details = $(detailsSelector);
+    if (!details) return;
+    details.innerHTML = "";
+    for (const sentence of result.sentences || []) {
+      const row = document.createElement("div");
+      row.className = `markup-sentence${sentence.kind === "narration" ? " is-narration" : ""}`;
+      const head = document.createElement("b");
+      head.textContent = `${Number(sentence.index) + 1}. ${markupKindLabel(sentence)}`;
+      row.appendChild(head);
+      row.appendChild(document.createTextNode(" "));
+      const tag = document.createElement("span");
+      tag.className = "markup-tag";
+      tag.textContent = sentence.emotion
+        ? `[${sentence.emotion}]`
+        : (sentence.kind === "dialogue" ? "无标记" : "不标记");
+      row.appendChild(tag);
+      row.appendChild(document.createTextNode(` · ${sentence.text || ""}`));
+      if (sentence.reason) {
+        const reason = document.createElement("div");
+        reason.textContent = `判断：${sentence.reason}`;
+        row.appendChild(reason);
+      }
+      details.appendChild(row);
+    }
+  }
+
+  async function prepareReaderMarkup(text) {
+    const result = await annotateMarkup(text);
+    renderMarkupResult(result, "#readerMarkupOutput", "#readerMarkupDetails", "#readerMarkupPanel");
+    return result;
+  }
+
+  async function showReaderMarkup() {
+    const text = $("#readerText").value.trim();
+    if (!text) { toast("先输入要读的文本"); return; }
+    const btn = $("#readerMarkupBtn");
+    setBusy(btn, true, "分析中…");
+    try {
+      const result = await prepareReaderMarkup(text);
+      const tags = (result.tags || []).map((tag) => `[${tag}]`).join(" ");
+      readerStatus(
+        `已生成内联标记 · ${result.sentences.length} 段 · ${tags || "未发现明确情绪，全部自然朗读"}`,
+      );
+    } catch (err) {
+      readerStatus(`分析失败：${err.message}`, true);
+    } finally {
+      setBusy(btn, false, "查看内联标记后文本");
+    }
   }
 
   function releaseReader(clearStatus = true) {
@@ -522,7 +579,15 @@
       await speakFormats(text, specs);
       return;
     }
-    const sentences = splitSentences(text);
+    let markedText = text;
+    try {
+      const result = await prepareReaderMarkup(text);
+      markedText = result.annotated_text || text;
+    } catch (err) {
+      readerStatus(`分析失败：${err.message}`, true);
+      return;
+    }
+    const sentences = splitSentences(markedText);
     reader.active = true;
     reader.stopFlag = false;
     reader.sentences = sentences;
@@ -556,6 +621,14 @@
   }
 
   async function speakFormats(text, specs) {
+    let markedText = text;
+    try {
+      const result = await prepareReaderMarkup(text);
+      markedText = result.annotated_text || text;
+    } catch (err) {
+      readerStatus(`分析失败：${err.message}`, true);
+      return;
+    }
     reader.formatBusy = true;
     releaseReader(false);
     stopPreview();
@@ -569,7 +642,7 @@
         const stopTick = statusTicker($("#readerStatus"), `合成 ${spec.label}…`);
         let entry;
         try {
-          entry = await fetchSpeech(text, spec);
+          entry = await fetchSpeech(markedText, spec);
         } finally {
           stopTick();
         }
@@ -596,6 +669,14 @@
     if (!text) { toast("先输入要读的文本"); return; }
     const specs = selectedFormatSpecs();
     const btn = $("#downloadBtn");
+    let markedText = text;
+    try {
+      const result = await prepareReaderMarkup(text);
+      markedText = result.annotated_text || text;
+    } catch (err) {
+      readerStatus(`分析失败：${err.message}`, true);
+      return;
+    }
     setBusy(btn, true, specs.length > 1 ? `合成 ${specs.length} 种格式…` : "整段合成中…");
     const stopTick = statusTicker(
       $("#readerStatus"),
@@ -603,7 +684,7 @@
     );
     try {
       for (const spec of specs) {
-        const entry = await fetchSpeech(text, spec);
+        const entry = await fetchSpeech(markedText, spec);
         const url = URL.createObjectURL(entry.blob);
         const a = document.createElement("a");
         a.href = url;
@@ -634,9 +715,153 @@
     });
     $("#stopBtn").addEventListener("click", () => releaseReader());
     $("#downloadBtn").addEventListener("click", downloadAll);
+    $("#readerMarkupBtn").addEventListener("click", showReaderMarkup);
+    $("#readerMarkupClose").addEventListener("click", () => {
+      $("#readerMarkupPanel").classList.add("hidden");
+    });
     $("#voiceSelect").addEventListener("change", () => highlightQuick());
     $("#readerText").addEventListener("keydown", (e) => {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) speak();
+    });
+  }
+
+  /* ---------------- 读音训练场 ---------------- */
+
+  function trainingStopPlayback(clearStatus = false) {
+    const player = $("#trainingPlayer");
+    player.pause();
+    player.removeAttribute("src");
+    player.load();
+    player.hidden = true;
+    if (state.trainingUrl) {
+      URL.revokeObjectURL(state.trainingUrl);
+      state.trainingUrl = "";
+    }
+    if (clearStatus) status($("#trainingStatus"), "");
+  }
+
+  async function annotateTraining() {
+    const text = $("#trainingText").value.trim();
+    if (!text) throw new Error("先输入要练习的文本");
+    const result = await annotateMarkup(text);
+    renderMarkupResult(
+      result,
+      "#trainingMarkupOutput",
+      "#trainingMarkupDetails",
+      "#trainingMarkupPanel",
+    );
+    const tags = (result.tags || []).map((tag) => `[${tag}]`).join(" ") || "未发现明确情绪";
+    $("#trainingMeta").textContent = `共 ${result.sentences.length} 段 · ${tags}`;
+    return result;
+  }
+
+  async function showTrainingMarkup() {
+    const btn = $("#trainingMarkupBtn");
+    setBusy(btn, true, "分析中…");
+    status($("#trainingStatus"), "分析上一句 / 本句 / 下一句…");
+    try {
+      const result = await annotateTraining();
+      const tags = (result.tags || []).map((tag) => `[${tag}]`).join(" ");
+      status(
+        $("#trainingStatus"),
+        `已生成内联标记 · ${tags || "全部自然朗读"}`,
+      );
+    } catch (err) {
+      status($("#trainingStatus"), `分析失败：${err.message}`, true);
+    } finally {
+      setBusy(btn, false, "查看内联标记后文本");
+    }
+  }
+
+  async function playTraining() {
+    const btn = $("#trainingPlayBtn");
+    setBusy(btn, true, "处理中…");
+    trainingStopPlayback();
+    status($("#trainingStatus"), "分析并生成标记后文本…");
+    try {
+      const result = await annotateTraining();
+      const markedText = result.annotated_text || result.marked_text || "";
+      if (!markedText.trim()) throw new Error("标记后文本为空");
+      const voice = $("#trainingVoiceSelect").value;
+      if (!voice) throw new Error("没有可用音色，请先到音色工坊生成音色");
+      const speed = Number($("#trainingSpeed").value);
+      status($("#trainingStatus"), "按标记后文本合成中…");
+      const res = await fetch("/v1/audio/speech", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "novel-tts",
+          input: markedText,
+          voice,
+          response_format: "wav",
+          speed,
+          // 与上方展示的 markedText 完全一致：不再二次自动标记。
+          auto_markup: false,
+        }),
+      });
+      if (!res.ok) {
+        let message = `${res.status} ${res.statusText}`;
+        try {
+          const data = await res.json();
+          message = data.detail || data.message || message;
+        } catch (_) { /* ignore */ }
+        throw new Error(message);
+      }
+      const blob = await res.blob();
+      trainingStopPlayback();
+      state.trainingUrl = URL.createObjectURL(blob);
+      const player = $("#trainingPlayer");
+      player.src = state.trainingUrl;
+      player.hidden = false;
+      try {
+        await player.play();
+      } catch (_) {
+        /* 浏览器自动播放限制：保留播放器，可手动点播放 */
+      }
+      const engine = res.headers.get("x-tts-engine") || "?";
+      const cache = res.headers.get("x-tts-cache") || "?";
+      const duration = Number(res.headers.get("x-tts-duration") || 0);
+      status(
+        $("#trainingStatus"),
+        `完成 · ${engine} · ${cache} · 音频 ${duration.toFixed(1)}s`,
+      );
+    } catch (err) {
+      trainingStopPlayback();
+      status($("#trainingStatus"), `失败：${err.message}`, true);
+    } finally {
+      setBusy(btn, false, "▶ 按标记文本朗读");
+    }
+  }
+
+  async function loadMarkupSpec() {
+    try {
+      const data = await json("/api/v1/tts/markup/spec");
+      state.markupSpec = data;
+      const wrap = $("#trainingTagList");
+      if (!wrap) return;
+      wrap.innerHTML = "";
+      for (const tag of data.tags || []) {
+        const chip = document.createElement("span");
+        chip.className = "tag-chip";
+        chip.textContent = `[${tag.id}]`;
+        chip.title = `${tag.label}：${tag.description}`;
+        wrap.appendChild(chip);
+      }
+    } catch (err) {
+      const wrap = $("#trainingTagList");
+      if (wrap) wrap.textContent = `标签加载失败：${err.message}`;
+    }
+  }
+
+  function bindTraining() {
+    $("#trainingMarkupBtn").addEventListener("click", showTrainingMarkup);
+    $("#trainingPlayBtn").addEventListener("click", playTraining);
+    $("#trainingStopBtn").addEventListener("click", () => trainingStopPlayback(true));
+    $("#trainingSpeed").addEventListener("input", (e) => {
+      $("#trainingSpeedVal").textContent = `${Number(e.target.value).toFixed(2)}×`;
+    });
+    $("#trainingText").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) showTrainingMarkup();
     });
   }
 
@@ -655,14 +880,14 @@
     }
   }
 
-  function renderVoiceSelect() {
-    const select = $("#voiceSelect");
+  function fillVoiceSelect(select, emptyLabel) {
+    if (!select) return;
     const current = select.value;
     select.innerHTML = "";
     if (!state.voices.length) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "（还没有音色，去工坊录一个）";
+      opt.textContent = emptyLabel;
       select.appendChild(opt);
       return;
     }
@@ -673,6 +898,11 @@
       select.appendChild(opt);
     }
     if (current && state.voices.some((v) => v.voice_id === current)) select.value = current;
+  }
+
+  function renderVoiceSelect() {
+    fillVoiceSelect($("#voiceSelect"), "（还没有音色，去工坊录一个）");
+    fillVoiceSelect($("#trainingVoiceSelect"), "（还没有音色，去工坊录一个）");
   }
 
   function voiceCard(v) {
@@ -1192,19 +1422,22 @@
     bindTabs();
     bindFormats();
     bindReader();
+    bindTraining();
     bindVoiceList();
     bindRandom();
     bindRecord();
     bindUpload();
     bindSave();
     const initial = (location.hash || "").replace("#", "");
-    if (initial === "studio" || initial === "reader") switchView(initial, false);
+    if (initial === "studio" || initial === "reader" || initial === "training") {
+      switchView(initial, false);
+    }
     const sub = new URLSearchParams(location.search).get("tab");
     if (sub) {
       const button = $(`.subtab[data-tab="${sub}"]`);
       if (button) button.click();
     }
-    await Promise.all([loadInfo(), loadVoices(), loadOptions()]);
+    await Promise.all([loadInfo(), loadVoices(), loadOptions(), loadMarkupSpec()]);
   }
 
   document.addEventListener("DOMContentLoaded", boot);

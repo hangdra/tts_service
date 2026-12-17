@@ -15,7 +15,7 @@ from ..config import settings
 from ..engines import default_engine_name, get_engine
 from ..platform import paths
 from ..services import voices as voice_service
-from . import reader, speech, studio, system, voices
+from . import markup, reader, speech, studio, system, voices
 
 
 @asynccontextmanager
@@ -55,9 +55,14 @@ app.add_middleware(
         "x-tts-engine",
         "x-tts-voice",
         "x-tts-cache",
+        "x-tts-cache-key",
+        "x-tts-sentence-md5",
         "x-tts-duration",
         "x-tts-elapsed-ms",
         "x-tts-timing",
+        "x-tts-sampling",
+        "x-tts-seed",
+        "x-tts-inline-markup",
         "x-audio-sample-rate",
         "x-audio-channels",
         "x-audio-format",
@@ -71,12 +76,20 @@ async def _no_cache_web_assets(request, call_next):
     """页面与静态 JS/CSS 每次刷新都重新校验，避免浏览器拿旧脚本导致新控件不显示。"""
     response = await call_next(request)
     path = request.url.path
-    if path in {"/", "/index.html"} or path.startswith("/static/"):
+    if path in {
+        "/",
+        "/index.html",
+        "/batch",
+        "/batch.html",
+        "/corpus",
+        "/corpus.html",
+    } or path.startswith("/static/"):
         response.headers["cache-control"] = "no-store"
     return response
 
 
 app.include_router(speech.router)
+app.include_router(markup.router)
 app.include_router(voices.router)
 app.include_router(studio.router)
 app.include_router(reader.router)
@@ -89,6 +102,18 @@ if _web.exists():
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
     return FileResponse(_web / "index.html")
+
+
+@app.get("/batch", include_in_schema=False)
+@app.get("/batch.html", include_in_schema=False)
+def batch_page() -> FileResponse:
+    return FileResponse(_web / "batch.html")
+
+
+@app.get("/corpus", include_in_schema=False)
+@app.get("/corpus.html", include_in_schema=False)
+def corpus_page() -> FileResponse:
+    return FileResponse(_web / "corpus.html")
 
 
 @app.get("/favicon.ico", include_in_schema=False)

@@ -10,13 +10,13 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from ..platform import audio
-from ..services import library, storage
+from ..services import library, pauses as pause_service, storage, synth_stats
 
 router = APIRouter(tags=["reader"], prefix="/api/v1/reader")
 
@@ -53,6 +53,13 @@ class ReaderSettingsRequest(BaseModel):
     bitrate: int | None = Field(default=None, ge=0, description="有损格式码率 bps")
 
 
+class PauseSettingsRequest(BaseModel):
+    pauses: dict[str, int] = Field(
+        default_factory=dict,
+        description="句末符号 → 停顿时长（毫秒）。支持 。！？!?…‥；;，,、：:. 以及 default / empty",
+    )
+
+
 class StorageCompactRequest(BaseModel):
     profile: str | None = Field(default=None, description="目标生成类型预设；不传用当前设置")
     format: str | None = Field(default=None, description="或直接指定目标格式")
@@ -60,6 +67,16 @@ class StorageCompactRequest(BaseModel):
     keep_wav: bool = False
     clean_temp: bool = True
     purge_cache: bool = False
+
+
+class CorpusDeleteRequest(BaseModel):
+    voices: list[str] = Field(
+        default_factory=list, description="要删除的音色版本 variant_id 列表"
+    )
+    chapters: list[int] | None = Field(
+        default=None,
+        description="章节下标列表；不传（或覆盖全部章节）表示删除这些音色版本的整套语料",
+    )
 
 
 class SentenceMatchRequest(BaseModel):
@@ -115,6 +132,34 @@ def books() -> dict:
     return {"books": library.list_books()}
 
 
+@router.get("/jobs/active")
+def active_job() -> dict:
+    """当前正在运行的合成任务；页面刷新后用它接上进度并允许停止。"""
+    return {"job": library.active_job()}
+
+
+@router.get("/corpus")
+def corpus_overview() -> dict:
+    """后台「语料管理」：已生成朗读数据的电子书、音色汇总与总大小。"""
+    items = library.corpus_overview()
+    return {
+        "books": items,
+        "book_count": len(items),
+        "voice_count": sum(len(item["voices"]) for item in items),
+        "chunks_done": sum(int(item["chunks_done"]) for item in items),
+        "bytes": sum(int(item["bytes"]) for item in items),
+        "duration_ms": sum(int(item["duration_ms"]) for item in items),
+    }
+
+
+@router.get("/synth-stats")
+def synth_stats_api(
+    limit: int = Query(default=5, ge=1, le=50, description="取最近多少条真实合成记录"),
+) -> dict:
+    """最近 N 条真实合成：耗时总和 / 音频时长总和（RTF）。缓存命中不计入。"""
+    return synth_stats.recent(limit, backfill=True)
+
+
 @router.put("/books/{book_id}")
 def register_book(book_id: str, req: BookRegisterRequest) -> dict:
     try:
@@ -129,6 +174,24 @@ def register_book(book_id: str, req: BookRegisterRequest) -> dict:
         raise _bad_request(exc) from exc
     except FileNotFoundError as exc:
         raise _not_found(exc) from exc
+
+
+@router.post("/import")
+async def import_book(
+    request: Request,
+    filename: str = Query(description="上传的 TXT 文件名"),
+    name: str | None = Query(default=None, description="可选书名；不传用文件名词干"),
+) -> dict:
+    """服务端批量合成页：直接上传 TXT，解析章节并登记成可合成的书。"""
+    raw = await request.body()
+    if len(raw) > 60 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="TXT 文件超过 60 MB，请拆分后上传")
+    try:
+        return library.import_text_book(filename, raw, name=name)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"保存/登记 TXT 失败：{exc}") from exc
 
 
 @router.get("/books/{book_id}/status")
@@ -210,6 +273,30 @@ def delete_book_voice(book_id: str, variant: str) -> dict:
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"deleted": f"{book_id}:{variant}"}
+
+
+@router.get("/books/{book_id}/corpus")
+def book_corpus(book_id: str) -> dict:
+    """后台「语料管理」：一本书的章节列表、AI 音色版本与逐章语料分布。"""
+    try:
+        return library.corpus_detail(book_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+
+
+@router.post("/books/{book_id}/corpus/delete")
+def delete_book_corpus(book_id: str, req: CorpusDeleteRequest) -> dict:
+    """后台「语料管理」：按「所选音色 × 所选章节」批量删除朗读语料。"""
+    try:
+        return library.delete_corpus(book_id, req.voices, req.chapters)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def _parse_chapters(raw: str | None) -> list[int] | None:
@@ -712,9 +799,31 @@ def reader_config() -> dict:
         "chunk_sentences": library.chunk_sentences_default(),
         "novel_roots": [str(p) for p in library.novel_roots()],
         "settings": library.reader_settings(),
+        "last_task": library.last_task(),
+        "pauses": pause_service.current(),
         "profiles": audio.reader_profiles(),
         "ffmpeg_available": audio.ffmpeg_available(),
     }
+
+
+@router.get("/pauses")
+def get_pauses() -> dict:
+    """句末停顿配置：符号 → 毫秒。合成新语料时写入 manifest 的 pause_after_ms。"""
+    return pause_service.describe()
+
+
+@router.put("/pauses")
+def put_pauses(req: PauseSettingsRequest) -> dict:
+    try:
+        return pause_service.update(req.pauses)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+
+
+@router.delete("/pauses")
+def reset_pauses() -> dict:
+    """恢复默认的句末停顿配置。"""
+    return pause_service.reset()
 
 
 @router.get("/settings")

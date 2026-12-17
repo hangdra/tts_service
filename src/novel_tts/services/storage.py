@@ -736,6 +736,8 @@ def purge_synth_cache(dry_run: bool) -> dict:
     total_files = total_bytes = 0
     for name, cache in (
         ("audio_cache", paths.audio_cache_dir()),
+        ("tts_cache", paths.tts_cache_dir()),
+        ("voice_prompts", paths.cache_dir() / "voice-prompts"),
         ("reader_transcode", paths.cache_dir() / "reader_transcode"),
     ):
         if not cache.is_dir():

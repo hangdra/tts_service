@@ -92,12 +92,12 @@ def default_max_frames_total() -> int:
         if torch.cuda.is_available():
             vram = torch.cuda.get_device_properties(0).total_memory / (1024**3)
             if vram >= 24:
-                return 24000
+                return 48000
             if vram >= 14:
-                return 16000
+                return 40000
             if vram >= 10:
-                return 12000
-            return 8000
+                return 24000
+            return 12000
     except Exception:
         pass
     return 6000
@@ -119,6 +119,12 @@ def default_max_graph_bytes() -> int:
     try:
         if torch.cuda.is_available():
             total = torch.cuda.get_device_properties(0).total_memory
+            if total >= 14 * 1024**3:
+                # 只加载一套模型（预置音色不会加载 Base）时，16 GB 卡可以留 5 GB 级
+                # 给 batch 32 的 KV 图；Base + CustomVoice 同时常驻时也仍在 16 GB 内。
+                return int(min(6.0 * 1024**3, total * 0.34))
+            if total >= 10 * 1024**3:
+                return int(min(4.0 * 1024**3, total * 0.28))
             return int(max(1.5 * 1024**3, min(4.0 * 1024**3, total * 0.22)))
     except Exception:
         pass
@@ -151,13 +157,37 @@ def _uninstall_mask_patch() -> None:
 
 # ---------------------------------------------------------------- 采样
 
+def _apply_repetition_penalty(
+    x: torch.Tensor,
+    history: torch.Tensor | None,
+    penalty: float,
+) -> torch.Tensor:
+    """与 HF RepetitionPenaltyLogitsProcessor 对齐：对已生成 token 的 logits 施加惩罚。
+
+    history: (B, T) 的已生成 code0 token；同一 token 只惩罚一次。
+    """
+    if history is None or penalty <= 1.000001:
+        return x
+    original_shape = x.shape
+    if x.dim() == 3:
+        x = x.reshape(x.shape[0], -1, x.shape[-1])[:, -1]
+    mask = torch.zeros_like(x, dtype=torch.bool)
+    mask.scatter_(1, history, True)
+    out = torch.where(mask, torch.where(x > 0, x / penalty, x * penalty), x)
+    if len(original_shape) == 3:
+        out = out.reshape(original_shape[0], 1, original_shape[-1])
+    return out
+
+
 def _sample(logits: torch.Tensor, do_sample: bool, top_k: float | None, top_p: float | None,
-            temperature: float | None) -> torch.Tensor:
+            temperature: float | None, repetition_penalty: float = 1.0,
+            history: torch.Tensor | None = None) -> torch.Tensor:
     """logits (B,1,V) → token (B,1)。与 HF 的 top-k/top-p/温度采样语义一致。"""
     batch = logits.shape[0]
     x = logits.reshape(batch, -1, logits.shape[-1])[:, -1] if logits.dim() == 3 else logits
     if not do_sample:
         return x.argmax(dim=-1, keepdim=True)
+    x = _apply_repetition_penalty(x, history, float(repetition_penalty or 1.0))
     t = float(temperature if temperature is not None else 1.0)
     if t > 0 and abs(t - 1.0) > 1e-6:
         x = x / t
@@ -473,6 +503,15 @@ class GraphTalker:
 
     # -- 图管理 --------------------------------------------------------
     def _bucket(self, need: int, batch: int = 1) -> int:
+        # 可选：给大 batch 设一个最低 KV 档位（默认关闭），档位越少缓存越省，
+        # 但短句也要按更大的 cache 长度算注意力，实测默认关闭最快。
+        try:
+            large_batch = max(1, int(os.environ.get("NOVEL_TTS_GRAPH_LARGE_BATCH", "16")))
+            min_bucket = max(0, int(os.environ.get("NOVEL_TTS_GRAPH_LARGE_BATCH_BUCKET", "0")))
+        except ValueError:
+            large_batch, min_bucket = 16, 0
+        if batch >= large_batch and min_bucket and batch * min_bucket <= self.max_frames_total:
+            need = max(need, min_bucket)
         for b in self.BUCKETS:
             if b > self.max_cache_len:
                 return 0
@@ -486,6 +525,23 @@ class GraphTalker:
         """一张图的估算占用：KV + 捕获私有池余量。"""
         return batch * max_len * self.kv_bytes_per_frame + 192 * 1024**2
 
+    def _stable_bucket(self, batch: int) -> int:
+        """每个批大小固定用一档最大的 cache 长度，不再按句子长短切多个档位。
+
+        同一个 (batch, bucket) 只捕获一次、之后一直复用。这样服务生命周期内
+        图的数量极少（引擎只会用 batch=1 与 batch=settings.batch_size 两种），
+        不需要驱逐/销毁旧图——实测销毁 CUDA Graph 后再 replay 会触发
+        access violation（torch 2.13 / CUDA 13 问题），直接让服务崩溃。
+        """
+        cap = self.max_frames_total // max(1, int(batch))
+        best = 0
+        for b in self.BUCKETS:
+            if b > self.max_cache_len:
+                break
+            if b <= cap:
+                best = b
+        return best
+
     def total_graph_bytes(self) -> int:
         return sum(self.graph_bytes(g.batch, g.max_len) for g in self._talker_graphs.values())
 
@@ -498,17 +554,19 @@ class GraphTalker:
             self._sub_graphs.pop(batch, None)
 
     def _evict_until_room(self, batch: int, bucket: int) -> None:
+        """只为新图检查预算/显存；不再驱逐已缓存的图（见 _stable_bucket）。"""
         need = self.graph_bytes(batch, bucket)
-        while self._talker_graphs and (
+        if (
             len(self._talker_graphs) + 1 > self.max_graphs
             or self.total_graph_bytes() + need > self.max_graph_bytes
         ):
-            oldest = min(self._talker_graphs, key=lambda k: self._last_used.get(k, 0))
-            self._forget(oldest)
-            torch.cuda.empty_cache()
+            raise GraphBudgetExceeded(
+                f"CUDA Graph 缓存已满（{len(self._talker_graphs)} 张 / "
+                f"{self.total_graph_bytes() // 1024**2} MiB），不再驱逐旧图"
+            )
+        margin = 256 * 1024**2  # 捕获期间的前向临时块
         free, _total = torch.cuda.mem_get_info()
-        # 再留 256 MiB 给捕获期间的前向临时块，避免"捕获到一半 OOM"把 CUDA 流弄坏
-        if free < need + 256 * 1024**2:
+        if free < need + margin:
             raise GraphBudgetExceeded(
                 f"显存不足，跳过 CUDA Graph 捕获（需要 {need // 1024**2} MiB，"
                 f"空闲 {free // 1024**2} MiB）"
@@ -517,9 +575,13 @@ class GraphTalker:
     def _graphs(self, batch: int, need: int) -> tuple[_TalkerGraph, _SubtalkerGraph]:
         if self._disabled:
             raise GraphBudgetExceeded("CUDA Graph 已停用")
-        bucket = self._bucket(need, batch)
+        bucket = self._stable_bucket(batch)
         if bucket == 0:
             raise GraphBudgetExceeded(f"批 {batch} × {need} 帧超出图预算")
+        if need > bucket:
+            raise GraphBudgetExceeded(
+                f"批 {batch} 需要 {need} 帧，固定档位 {bucket} 放不下"
+            )
         key = (batch, bucket)
         tg = self._talker_graphs.get(key)
         sg = self._sub_graphs.get(batch)
@@ -529,8 +591,6 @@ class GraphTalker:
             return tg, sg
 
         self._evict_until_room(batch, bucket)
-        # 驱逐可能顺手把本批的 subtalker 图也放掉了，重新取一次
-        sg = self._sub_graphs.get(batch)
         try:
             if sg is None:
                 sg = _SubtalkerGraph(self.talker.code_predictor, batch, 32, self.dtype)
@@ -552,22 +612,16 @@ class GraphTalker:
         self._last_used[key] = self._use_tick
         self._use_tick += 1
         self.capture_count += 1
-        while self._talker_graphs and (
-            len(self._talker_graphs) > self.max_graphs
-            or self.total_graph_bytes() > self.max_graph_bytes
-        ):
-            if len(self._talker_graphs) <= 1:
-                break
-            oldest = min(self._talker_graphs, key=lambda k: self._last_used.get(k, 0))
-            self._forget(oldest)
-            torch.cuda.empty_cache()
         return tg, sg
 
     def can_run(self, inputs_embeds: torch.Tensor, max_new_tokens: int) -> bool:
         if self._disabled:
             return False
+        bucket = self._stable_bucket(int(inputs_embeds.shape[0]))
+        if bucket == 0:
+            return False
         need = int(inputs_embeds.shape[1]) + min(int(max_new_tokens), 512) + 4
-        return self._bucket(need, int(inputs_embeds.shape[0])) != 0
+        return need <= bucket
 
     # -- 主流程 --------------------------------------------------------
     @torch.no_grad()
@@ -583,6 +637,7 @@ class GraphTalker:
         top_k = kwargs.get("top_k", 50)
         top_p = kwargs.get("top_p", 1.0)
         temperature = kwargs.get("temperature", 0.9)
+        repetition_penalty = float(kwargs.get("repetition_penalty", 1.05))
         sub_do_sample = bool(kwargs.get("subtalker_dosample", True))
         sub_top_k = kwargs.get("subtalker_top_k", 50)
         sub_top_p = kwargs.get("subtalker_top_p", 1.0)
@@ -614,13 +669,18 @@ class GraphTalker:
 
         records: list[tuple] = [((hidden,), None)]      # 与 HF 一致：prefill 步骤 codec_ids=None
         self.last_codes = []
+        code0_history: torch.Tensor | None = None
         finished = torch.zeros(batch, dtype=torch.bool, device=dev)
         frames = 0
         try:
             while frames < max_new:
                 if profile:
                     torch.cuda.synchronize(); c0 = p()
-                code0 = _sample(logits, do_sample, top_k, top_p, temperature)   # (B,1)
+                code0 = _sample(
+                    logits, do_sample, top_k, top_p, temperature,
+                    repetition_penalty=repetition_penalty,
+                    history=code0_history,
+                )   # (B,1)
                 if profile:
                     torch.cuda.synchronize(); c1 = p(); acc["t_sample0"] += c1 - c0
                 last_id_hidden = embed_in(code0)                              # (B,1,H)
@@ -683,6 +743,11 @@ class GraphTalker:
                     torch.cuda.synchronize(); c5 = p(); acc["t_talk"] += c5 - c4
                 records.append(((past_hidden,), codec_ids))
                 self.last_codes.append(codec_ids.detach())
+                code0_history = (
+                    code0.detach()
+                    if code0_history is None
+                    else torch.cat([code0_history, code0.detach()], dim=1)
+                )
                 finished |= code0.view(-1) == eos_id
                 frames += 1
                 # 少同步：每 8 帧查一次是否全部结束
@@ -768,6 +833,12 @@ def install(talker) -> GraphTalker | None:
                                        tts_pad_embed, **kwargs)
             except GraphBudgetExceeded:
                 # 只是"这张图形状不划算/显存不够"，官方路径完全可用，静默回退
+                # 但大 batch 的官方 generate 会申请 batch×max_new_tokens 的动态
+                # KV cache（32×1024 帧约 3.7 GB），显存紧张时会把整机拖死。
+                # 批 > 1 时把异常抛给引擎，让引擎拆成更小的批再走图；
+                # 图已停用（或单句）时才直接用官方路径。
+                if int(inputs_embeds.shape[0]) > 1 and not runner._disabled:
+                    raise
                 return original(inputs_embeds=inputs_embeds, attention_mask=attention_mask,
                                 trailing_text_hidden=trailing_text_hidden,
                                 tts_pad_embed=tts_pad_embed, **kwargs)
@@ -801,6 +872,11 @@ def install(talker) -> GraphTalker | None:
                     raise RuntimeError(
                         "CUDA Graph 捕获失败且 CUDA 流仍停留在捕获态，图路径已停用；"
                         "请重启服务后重试（通常是显存被其他程序占满）"
+                    ) from exc
+                if int(inputs_embeds.shape[0]) > 1:
+                    # 图已停用：让引擎按显存拆小批后重试（下一步会走官方路径）
+                    raise GraphBudgetExceeded(
+                        f"CUDA Graph 出错，批 {int(inputs_embeds.shape[0])} 需拆小批重试: {exc}"
                     ) from exc
                 return original(inputs_embeds=inputs_embeds, attention_mask=attention_mask,
                                 trailing_text_hidden=trailing_text_hidden,

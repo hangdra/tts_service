@@ -51,6 +51,13 @@ def info() -> dict:
         device = describe_device()
     except Exception as exc:  # pragma: no cover
         device = {"available": False, "error": str(exc)}
+    vram: dict = {"available": False}
+    try:
+        from ..engines.qwen3tts import vram_info  # noqa: PLC0415
+
+        vram = vram_info()
+    except Exception as exc:  # pragma: no cover
+        vram = {"available": False, "error": str(exc)}
     return {
         "version": __version__,
         "server_id": paths.server_id(),
@@ -64,6 +71,7 @@ def info() -> dict:
         "max_chars": settings.max_chars,
         "batch_size": settings.batch_size,
         "device": device,
+        "vram": vram,
         "default_engine": default_engine_name(),
         "engines": list_engines(),
         "voices": len(voice_service.list_voices()),

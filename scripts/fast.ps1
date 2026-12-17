@@ -1,4 +1,4 @@
-﻿param(
+param(
   [switch]$Detach,
   [int]$Port = 8787
 )
@@ -7,10 +7,11 @@
 #   .\scripts\fast.ps1              # 前台
 #   .\scripts\fast.ps1 -Detach      # 后台常驻
 #
-# 组合依据（5070 Ti 16 GB 实测，见 docs/eval/perf-2026-12-14-fastest.md）：
+# 组合依据（5070 Ti 16 GB 实测）：
 #   - CUDA Graph 解码必开（关掉慢 6 倍）
-#   - 批 12 是 0.6B CustomVoice 的吞吐拐点（RTF 0.06）；批 16 反而回退
-#   - 图预算要跟着显存走：8 GB 卡用 6 句/8000 帧，16 GB 卡用 12 句/16000 帧
+#   - 批 32 + 按句子长度分桶 + 跨块合并，比旧的批 10~12 快约 1.5~2 倍；
+#     预置音色只加载 CustomVoice（Base 克隆模型懒加载），显存留给 CUDA Graph
+#   - 图预算跟着显存走；批 32 需要 batch×档位 ≤ 帧预算（16 GB → 40000 帧）
 #   - 启动预热把 codec autotune + 图捕获提前付掉
 
 . (Join-Path $PSScriptRoot 'env.ps1')
@@ -23,13 +24,13 @@ try {
 } catch { }
 
 if ($vram -ge 20000) {
-  $batch = 12; $frames = 20000
+  $batch = 32; $frames = 48000
 } elseif ($vram -ge 14000) {
-  $batch = 12; $frames = 16000
+  $batch = 32; $frames = 40000
 } elseif ($vram -ge 10000) {
-  $batch = 10; $frames = 12000
+  $batch = 16; $frames = 24000
 } elseif ($vram -gt 0) {
-  $batch = 6; $frames = 8000
+  $batch = 8; $frames = 12000
 } else {
   $batch = 6; $frames = 6000
 }

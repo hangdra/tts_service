@@ -27,6 +27,7 @@ from typing import Any
 
 from ..config import settings
 from ..platform import audio, paths
+from . import synth_stats
 
 _STORE_NAME = "reader-estimates.json"
 _STORE_VERSION = 1
@@ -773,6 +774,15 @@ def record_manifest(manifest: dict[str, Any], *, source: str = "real") -> dict[s
                 source=source,
             )
             _save_store()
+            if source == "real" and elapsed > 0:
+                synth_stats.record(
+                    elapsed_ms=elapsed,
+                    audio_ms=audio_ms,
+                    voice_id=voice_id,
+                    engine=engine,
+                    speed=speed,
+                    chars=chars,
+                )
             return entry
     except Exception:  # noqa: BLE001  预估写入失败绝不能影响真实合成
         return None

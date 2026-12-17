@@ -115,10 +115,15 @@ def test_register_and_generate(client: TestClient, voice_id: str) -> None:
     job = resp.json()
     assert job["total"] == 2
     assert job["status"] in {"running", "done"}
+    expected_chars = sum(len(sentence) for chapter in CHAPTERS for sentence in chapter["sentences"])
+    assert job["total_chars"] == expected_chars
+    assert 0 <= job["done_chars"] <= expected_chars
 
     status = _wait_job(client)
     assert status["done_chapters"] == 2
     assert status["job"]["status"] == "done"
+    assert status["job"]["total_chars"] == expected_chars
+    assert status["job"]["done_chars"] == expected_chars
     assert all(row["ready"] for row in status["chapters"])
     assert status["duration_ms"] > 0
 

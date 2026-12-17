@@ -328,7 +328,16 @@ class MLXEngine(TTSEngine):
         _release_cache()
         return self._post(data, sr, sample_rate, speed)
 
-    def synthesize(self, text: str, voice: VoiceAsset, speed: float = 1.0, sample_rate: int = 24000) -> np.ndarray:
+    def synthesize(
+        self,
+        text: str,
+        voice: VoiceAsset,
+        speed: float = 1.0,
+        sample_rate: int = 24000,
+        sampling: object = None,
+    ) -> np.ndarray:
+        # mlx-audio 的采样参数入口与 qwen_tts 不同，当前保持默认；参数快照仍会
+        # 写进缓存键与日志，方便识别“同一请求在不同引擎上不可复现”。
         design = voice.design or {}
         if design.get("speaker"):
             return self._synth_custom(text, voice, speed, sample_rate)
@@ -339,6 +348,7 @@ class MLXEngine(TTSEngine):
         jobs: list[tuple[str, VoiceAsset]],
         speed: float = 1.0,
         sample_rate: int = 24000,
+        sampling: object = None,
     ) -> list[np.ndarray]:
         """一批一次前向。mlx-audio 的 batch_generate 在 M 系上近似线性扩展。
 
@@ -348,7 +358,7 @@ class MLXEngine(TTSEngine):
             return []
         if len(jobs) == 1:
             text, voice = jobs[0]
-            return [self.synthesize(text, voice, speed=speed, sample_rate=sample_rate)]
+            return [self.synthesize(text, voice, speed=speed, sample_rate=sample_rate, sampling=sampling)]
 
         first = jobs[0][1]
         same_voice = all(v.voice_id == first.voice_id for _, v in jobs)
@@ -405,10 +415,10 @@ class MLXEngine(TTSEngine):
             for i in retry:
                 text, voice = jobs[i]
                 logger.warning("MLX 批生成结果异常，改用单句重跑: %r", text[:32])
-                out[i] = self.synthesize(text, voice, speed=speed, sample_rate=sample_rate)
+                out[i] = self.synthesize(text, voice, speed=speed, sample_rate=sample_rate, sampling=sampling)
             return out
         return [
-            self.synthesize(text, voice, speed=speed, sample_rate=sample_rate)
+            self.synthesize(text, voice, speed=speed, sample_rate=sample_rate, sampling=sampling)
             for text, voice in jobs
         ]
 

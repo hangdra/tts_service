@@ -94,7 +94,15 @@ class MockEngine(TTSEngine):
     name = "mock"
     version = "1"
 
-    def synthesize(self, text: str, voice: VoiceAsset, speed: float = 1.0, sample_rate: int = 24000) -> np.ndarray:
+    def synthesize(
+        self,
+        text: str,
+        voice: VoiceAsset,
+        speed: float = 1.0,
+        sample_rate: int = 24000,
+        sampling: object = None,
+    ) -> np.ndarray:
+        # mock 是确定性占位音，采样参数只为了保持引擎接口一致
         f0 = _gender_f0(voice)
         rate = max(0.4, _rate(voice) * max(0.25, speed))
         bright, husky = _timbre(voice)
