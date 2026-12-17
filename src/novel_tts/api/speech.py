@@ -397,17 +397,21 @@ async def openai_speech(req: OpenAISpeechRequest) -> Response:
         len(text),
         params.canonical_json(),
     )
-    result = await run_in_threadpool(
-        synth_service.synthesize,
-        text,
-        voice,
-        req.speed,
-        None,
-        settings.sample_rate,
-        True,
-        params,
-        req.auto_markup,
-    )
+    synth_service.interactive_begin()
+    try:
+        result = await run_in_threadpool(
+            synth_service.synthesize,
+            text,
+            voice,
+            req.speed,
+            None,
+            settings.sample_rate,
+            True,
+            params,
+            req.auto_markup,
+        )
+    finally:
+        synth_service.interactive_end()
     store.touch(voice.voice_id)
     return _audio_response(result, voice.voice_id, req.response_format, result.elapsed_ms, started)
 
@@ -432,17 +436,21 @@ async def tts(req: TTSRequest) -> Response:
         len(text),
         params.canonical_json(),
     )
-    result = await run_in_threadpool(
-        synth_service.synthesize,
-        text,
-        voice,
-        req.speed,
-        engine_name,
-        settings.sample_rate,
-        req.cache,
-        params,
-        req.auto_markup,
-    )
+    synth_service.interactive_begin()
+    try:
+        result = await run_in_threadpool(
+            synth_service.synthesize,
+            text,
+            voice,
+            req.speed,
+            engine_name,
+            settings.sample_rate,
+            req.cache,
+            params,
+            req.auto_markup,
+        )
+    finally:
+        synth_service.interactive_end()
     store.touch(voice.voice_id)
     return _audio_response(result, voice.voice_id, req.format, result.elapsed_ms, started)
 

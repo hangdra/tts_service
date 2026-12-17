@@ -70,3 +70,28 @@ def test_recent_can_backfill_from_existing_chunk_manifests(
     assert data["synth_ms"] == 400
     assert data["audio_ms"] == 4000
     assert data["rtf"] == 0.1
+
+
+def test_recent_excludes_standalone_and_uses_pure_synth_time(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = tmp_path / "synth-recent.json"
+    monkeypatch.setattr(synth_stats, "_store_path", lambda: path)
+    synth_stats.record(elapsed_ms=1000, synth_ms=900, encode_ms=100, audio_ms=10000)
+    synth_stats.record(
+        elapsed_ms=5000,
+        synth_ms=4000,
+        encode_ms=1000,
+        audio_ms=20000,
+        standalone=True,
+    )
+    synth_stats.record(elapsed_ms=500, synth_ms=450, encode_ms=50, audio_ms=5000)
+
+    data = synth_stats.recent(5)
+    assert data["samples"] == 2
+    assert data["excluded"] == 1
+    assert data["synth_ms"] == 1350
+    assert data["encode_ms"] == 150
+    assert data["rtf"] == round(1350 / 15000, 4)
+    assert data["rtf_with_encode"] == round(1500 / 15000, 4)
+    assert all(item.get("standalone") is not True for item in data["items"])

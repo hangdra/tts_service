@@ -121,7 +121,6 @@ COPY pyproject.toml ./
 COPY src ./src
 COPY web ./web
 COPY assets ./assets
-COPY tests/outside ./tests/outside
 COPY constraints-torch.txt requirements.txt requirements-engine.txt ./
 COPY docker/entrypoint.sh /usr/local/bin/novel-tts-entrypoint
 

@@ -156,7 +156,10 @@ def corpus_overview() -> dict:
 def synth_stats_api(
     limit: int = Query(default=5, ge=1, le=50, description="取最近多少条真实合成记录"),
 ) -> dict:
-    """最近 N 条真实合成：耗时总和 / 音频时长总和（RTF）。缓存命中不计入。"""
+    """最近 N 条稳态真实合成：纯合成耗时 / 音频时长（RTF）。
+
+    缓存命中、Opus 编码和一次性的模型加载/预热都不计入。
+    """
     return synth_stats.recent(limit, backfill=True)
 
 
@@ -291,6 +294,19 @@ def delete_book_corpus(book_id: str, req: CorpusDeleteRequest) -> dict:
     """后台「语料管理」：按「所选音色 × 所选章节」批量删除朗读语料。"""
     try:
         return library.delete_corpus(book_id, req.voices, req.chapters)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/books/{book_id}/corpus/partials/delete")
+def delete_book_partials(book_id: str) -> dict:
+    """后台「语料管理」：删除本书所有音色版本未最终落盘的中间生成数据。"""
+    try:
+        return library.delete_partials(book_id)
     except ValueError as exc:
         raise _bad_request(exc) from exc
     except FileNotFoundError as exc:

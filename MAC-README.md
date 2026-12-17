@@ -13,7 +13,7 @@
 - `scripts/` —— `env.sh` `setup_mac.sh` `fast_mac.sh` 等入口
 - `assets/` —— 预置音色池、录音引导文本
 - `data/voices/` —— 16 个已保存音色（含参考音频，直接可试听/克隆）
-- `tests/` —— pytest + `tests/outside/` 示例小说（可拿它试整书朗读）
+- `tests/` —— pytest 测试集（测试数据写 `.tmp`，不碰 C 盘）
 - `docs/` —— 接口文档、耗时实测
 
 Mac 上**没有**的：模型（MLX 版首次使用时自动下到 `.cache/hf`）、`.venv`、`data/cache`、`data/readaloud`。

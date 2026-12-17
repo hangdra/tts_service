@@ -261,16 +261,18 @@ def test_job_exposes_batch_progress_while_synthesizing(
     assert resp.status_code == 200, resp.text
     voice = _two_voices(client)[0]
 
-    def fake_groups(
+    def fake_streaming(
         groups,
         voice_arg,
         speed=1.0,
         engine_name=None,
         sample_rate=24000,
-        use_cache=True,
         sampling=None,
         auto_markup=True,
         progress=None,
+        on_group=None,
+        should_stop=None,
+        **kwargs,
     ):
         total = sum(len(group) for group in groups)
         if progress is not None:
@@ -299,9 +301,12 @@ def test_job_exposes_batch_progress_while_synthesizing(
                     segments=segments,
                 )
             )
-        return results
+        for idx, result in enumerate(results):
+            if on_group is not None:
+                on_group(idx, result)
+        return {"stopped": False, "parts": total, "groups": len(groups)}
 
-    monkeypatch.setattr(synth_service, "synthesize_groups", fake_groups)
+    monkeypatch.setattr(synth_service, "synthesize_groups_streaming", fake_streaming)
     started = client.post(
         f"/api/v1/reader/books/{book_id}/job",
         json={"voice_id": voice["voice_id"], "engine": "mock", "format": "wav"},
@@ -336,10 +341,10 @@ def test_job_exposes_batch_progress_while_synthesizing(
     client.delete(f"/api/v1/reader/books/{book_id}")
 
 
-def test_first_chunk_is_synthesized_alone_for_fast_start(
+def test_reader_pool_spanning_chapters_is_synthesized_together(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """首块单独成批先合成（几秒内可试听），后续块再合并吃满批。"""
+    """批量预生成不需要首块优先：跨章节的块直接合并成一个句池。"""
     import numpy as np
 
     from novel_tts.services import synth as synth_service
@@ -358,34 +363,15 @@ def test_first_chunk_is_synthesized_alone_for_fast_start(
     voice = _two_voices(client)[0]
     calls: list[list[int]] = []
 
-    def fake_groups(groups, *args, **kwargs):
+    def fake_streaming(groups, *args, on_group=None, progress=None, should_stop=None, **kwargs):
         calls.append([len(group) for group in groups])
-        results = []
-        for group in groups:
-            segments = [
-                synth_service.SegmentInfo(
-                    text=text,
-                    start_ms=i * 100,
-                    duration_ms=100,
-                    pause_after_ms=0,
-                    index=i,
-                )
-                for i, text in enumerate(group)
-            ]
-            results.append(
-                synth_service.SynthResult(
-                    audio=np.full(2400, 0.05, dtype=np.float32),
-                    sample_rate=24000,
-                    cache_key="",
-                    cached=False,
-                    engine="mock",
-                    elapsed_ms=1,
-                    segments=segments,
-                )
-            )
-        return results
+        results = _fake_group_results(groups)
+        for idx, result in enumerate(results):
+            if on_group is not None:
+                on_group(idx, result)
+        return {"stopped": False, "parts": sum(len(g) for g in groups), "groups": len(groups)}
 
-    monkeypatch.setattr(synth_service, "synthesize_groups", fake_groups)
+    monkeypatch.setattr(synth_service, "synthesize_groups_streaming", fake_streaming)
     started = client.post(
         f"/api/v1/reader/books/{book_id}/job",
         json={"voice_id": voice["voice_id"], "engine": "mock", "format": "wav"},
@@ -400,8 +386,227 @@ def test_first_chunk_is_synthesized_alone_for_fast_start(
             break
         time.sleep(0.05)
     assert job.get("status") == "done", job
-    # 第一块单独一批；后面的块合并（3 个块 → [1] + [1, 1]）
-    assert calls == [[1], [1, 1]]
+    # 3 个章节的 3 个块合并在一个句池里合成
+    assert calls == [[1, 1, 1]]
+    client.delete(f"/api/v1/reader/books/{book_id}")
+
+
+def test_reader_pool_default_matches_documented_batch_multiple(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """句池默认应为文档中的 batch×6（批 32 → 192 句），且允许环境变量覆盖。"""
+    from types import SimpleNamespace
+
+    from novel_tts.services import library as library_service
+
+    monkeypatch.delenv("NOVEL_TTS_READER_GROUP_SENTENCES", raising=False)
+    monkeypatch.setattr(library_service, "settings", SimpleNamespace(batch_size=32))
+    assert library_service._reader_group_sentences() == 192
+
+    monkeypatch.setattr(library_service, "settings", SimpleNamespace(batch_size=6))
+    assert library_service._reader_group_sentences() == 36
+
+    monkeypatch.setenv("NOVEL_TTS_READER_GROUP_SENTENCES", "500")
+    assert library_service._reader_group_sentences() == 500
+
+
+def test_reader_window_chars_default_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from novel_tts.services import library as library_service
+
+    monkeypatch.delenv("NOVEL_TTS_READER_WINDOW_CHARS", raising=False)
+    monkeypatch.setattr(library_service, "settings", SimpleNamespace(batch_size=32))
+    assert library_service._reader_window_chars() == 0
+    monkeypatch.setenv("NOVEL_TTS_READER_WINDOW_CHARS", "200000")
+    assert library_service._reader_window_chars() == 200_000
+    monkeypatch.setenv("NOVEL_TTS_READER_WINDOW_CHARS", "0")
+    assert library_service._reader_window_chars() == 0
+
+
+def test_public_job_progress_uses_intermediate_synthesis_stats() -> None:
+    from novel_tts.services import library as library_service
+
+    job = {
+        "status": "running",
+        "started_at_ts": time.time() - 10,
+        "total": 10,
+        "done": 0,
+        "skipped": 0,
+        "total_chars": 1000,
+        "done_chars": 700,
+        "pending_chars": 500,
+        "pending_sentences": 10,
+        "total_sentences": 10,
+        "done_sentences": 7,
+        "synth_done": 3,
+        "task_chars_done": 200,
+        "task_sentences_done": 7,
+        "saved_chars": 0,
+        "saved_sentences": 0,
+        "rtf_synth_ms": 2000,
+        "rtf_audio_ms": 40000,
+        "batch": {"done": 4, "total": 8},
+    }
+    out = library_service._public_job(job)
+    assert out["chunks_total"] == 10
+    assert out["chunks_done"] == 3
+    assert out["task_chars_total"] == 500
+    assert out["task_chars_done"] == 200
+    assert out["intermediate_chunks"] == 3
+    assert out["intermediate_chars"] == 200
+    assert out["intermediate_sentences"] == 7
+    assert out["rtf"] == 0.05
+    # 已有 500 字、本次已合成 200 字、剩余待合成 300 字 → 约 15 秒
+    assert out["eta_sec"] == pytest.approx(15, abs=1)
+
+
+def test_streaming_job_cleans_partial_files_after_saving(client: TestClient) -> None:
+    from novel_tts.services import library as library_service
+
+    book_id = "bk_pytest_partial_clean"
+    client.delete(f"/api/v1/reader/books/{book_id}")
+    sentences = [f"第 {i + 1} 条测试句子。" for i in range(12)]
+    resp = client.put(
+        f"/api/v1/reader/books/{book_id}",
+        json={
+            "name": "pytest 中间片段清理",
+            "total": 1,
+            "chapters": [{"index": 0, "title": "第一章", "sentences": sentences}],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    voice = _two_voices(client)[0]
+    started = client.post(
+        f"/api/v1/reader/books/{book_id}/job",
+        json={"voice_id": voice["voice_id"], "engine": "mock", "format": "wav"},
+    )
+    assert started.status_code == 200, started.text
+    variant = started.json().get("variant_id")
+    assert variant
+    job = {}
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        status = client.get(f"/api/v1/reader/books/{book_id}/status").json()
+        job = status.get("job") or {}
+        if job.get("status") not in {"running", "queued"}:
+            break
+        time.sleep(0.05)
+    assert job.get("status") == "done", job
+    assert job.get("done_sentences") == len(sentences)
+    assert job.get("done_chars") == sum(len(sentence) for sentence in sentences)
+    assert job.get("synth_batches_total", 0) > 0
+    assert job.get("synth_batches_done") == job.get("synth_batches_total")
+    partial_dir = library_service._variant_dir(book_id, variant) / "partial"
+    assert not partial_dir.exists() or not list(partial_dir.glob("*.part"))
+    client.delete(f"/api/v1/reader/books/{book_id}")
+
+
+def test_resume_adopts_historical_params_from_partial_header(client: TestClient) -> None:
+    from novel_tts.services import library as library_service
+    from novel_tts.services import partials
+    from novel_tts.services.sampling import SamplingParams
+
+    book_id = "bk_pytest_partial_params"
+    client.delete(f"/api/v1/reader/books/{book_id}")
+    sentence = "历史参数测试句子。"
+    resp = client.put(
+        f"/api/v1/reader/books/{book_id}",
+        json={
+            "name": "pytest 中间态参数",
+            "total": 1,
+            "chapters": [{"index": 0, "title": "第一章", "sentences": [sentence]}],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    voice = _two_voices(client)[0]
+    variant = library_service.variant_id_for(voice["voice_id"], 1.0)
+    partial_dir = library_service._variant_dir(book_id, variant) / "partial"
+    sampling = SamplingParams.defaults().canonical()
+    sampling["temperature"] = 0.3
+    sampling["seed"] = 123
+    params = {
+        "engine": "mock",
+        "engine_version": "1",
+        "voice_id": voice["voice_id"],
+        "voice_content_hash": str(voice.get("content_hash") or ""),
+        "ref_text": "",
+        "design": voice.get("design") or {},
+        "attributes": voice.get("attributes") or {},
+        "speed": 1.0,
+        "sample_rate": 16000,
+        "sampling": sampling,
+        "auto_markup": False,
+        "markup_version": 0,
+        "pipeline_version": 0,
+    }
+    handle, _parts = partials.open_for_resume(
+        partials.part_path(partial_dir, 0, 0),
+        library_service._hash_sentences([sentence]),
+        "historical-config",
+        params,
+    )
+    handle.close()
+    started = client.post(
+        f"/api/v1/reader/books/{book_id}/job",
+        json={"voice_id": voice["voice_id"], "speed": 1.0, "format": "wav"},
+    )
+    assert started.status_code == 200, started.text
+    job = started.json()
+    assert job["resume_partial_chunks"] == 1
+    assert job["sampling"]["temperature"] == 0.3
+    assert job["sampling"]["seed"] == 123
+    assert job["auto_markup"] is False
+    assert job["sample_rate"] == 16000
+    assert job["engine"] == "mock"
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        status = client.get(f"/api/v1/reader/books/{book_id}/status").json()
+        current = status.get("job") or {}
+        if current.get("status") not in {"running", "queued"}:
+            assert current.get("status") == "done", current
+            break
+        time.sleep(0.05)
+    client.delete(f"/api/v1/reader/books/{book_id}")
+
+
+def test_corpus_detail_and_delete_partials(client: TestClient) -> None:
+    from novel_tts.services import library as library_service
+    from novel_tts.services import partials
+
+    book_id = "bk_pytest_partial_delete"
+    client.delete(f"/api/v1/reader/books/{book_id}")
+    resp = client.put(
+        f"/api/v1/reader/books/{book_id}",
+        json={
+            "name": "pytest 中间数据删除",
+            "total": 1,
+            "chapters": [{"index": 0, "title": "第一章", "sentences": ["中间数据。"]}],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    voice = _two_voices(client)[0]
+    variant = library_service.variant_id_for(voice["voice_id"], 1.0)
+    partial_dir = library_service._variant_dir(book_id, variant) / "partial"
+    path = partials.part_path(partial_dir, 0, 0)
+    handle, _parts = partials.open_for_resume(
+        path, "old-hash", "old-config", {"engine": "mock"}
+    )
+    handle.write(b"partial-audio-bytes")
+    handle.close()
+    expected_bytes = path.stat().st_size
+
+    detail = client.get(f"/api/v1/reader/books/{book_id}/corpus").json()
+    assert detail["partial_files"] == 1
+    assert detail["partial_bytes"] == expected_bytes
+
+    deleted = client.post(f"/api/v1/reader/books/{book_id}/corpus/partials/delete")
+    assert deleted.status_code == 200, deleted.text
+    payload = deleted.json()
+    assert payload["deleted_files"] == 1
+    assert payload["freed_bytes"] == expected_bytes
+    assert not path.exists()
+    assert client.get(f"/api/v1/reader/books/{book_id}/corpus").json()["partial_files"] == 0
     client.delete(f"/api/v1/reader/books/{book_id}")
 
 
@@ -458,11 +663,21 @@ def test_encoding_and_writing_overlaps_next_batch_synthesis(
     events: list[tuple[float, str, object]] = []
     save_delays = 0
 
-    def fake_groups(groups, *args, **kwargs):
+    def fake_streaming(groups, *args, on_group=None, progress=None, should_stop=None, **kwargs):
         events.append((time.perf_counter(), "synth_start", [len(g) for g in groups]))
         time.sleep(0.08)
-        events.append((time.perf_counter(), "synth_end", [len(g) for g in groups]))
-        return _fake_group_results(groups)
+        total = sum(len(g) for g in groups)
+        if progress is not None:
+            progress(total, total)
+        results = _fake_group_results(groups)
+        for idx, result in enumerate(results):
+            if on_group is not None:
+                on_group(idx, result)
+            if idx == 0:
+                # 第一块已交给写盘线程，这里模拟继续合成后面的块
+                events.append((time.perf_counter(), "synth_next", None))
+                time.sleep(0.08)
+        return {"stopped": False, "parts": total, "groups": len(groups)}
 
     def fake_save(book_id_arg, variant, meta, chapter, chunk, first, sentences, result, *args, **kwargs):
         nonlocal save_delays
@@ -472,7 +687,7 @@ def test_encoding_and_writing_overlaps_next_batch_synthesis(
         events.append((time.perf_counter(), "save_end", chunk))
         return {"chapter": chapter, "chunk": chunk}
 
-    monkeypatch.setattr(synth_service, "synthesize_groups", fake_groups)
+    monkeypatch.setattr(synth_service, "synthesize_groups_streaming", fake_streaming)
     monkeypatch.setattr(library_service, "_save_chunk", fake_save)
     started = client.post(
         f"/api/v1/reader/books/{book_id}/job",
@@ -495,9 +710,9 @@ def test_encoding_and_writing_overlaps_next_batch_synthesis(
     assert job.get("saving") is None
 
     synths = [ev for ev in events if ev[1] == "synth_start"]
-    assert [ev[2] for ev in synths] == [[1], [1, 1]]
+    assert [ev[2] for ev in synths] == [[1, 1, 1]]
     assert save_delays == 3
-    second_synth_start = next(ev[0] for ev in events if ev[1] == "synth_start" and ev[2] == [1, 1])
+    second_synth_start = next(ev[0] for ev in events if ev[1] == "synth_next")
     first_save_end = next(ev[0] for ev in events if ev[1] == "save_end")
     # 第一批的块还在写盘时，第二批合成已经开始了（真正并行，不是串行等待）
     assert second_synth_start < first_save_end, events

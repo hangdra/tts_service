@@ -39,8 +39,10 @@ from ..platform import audio, paths
 from . import book_import
 from . import estimate as estimate_service
 from . import identity
+from . import partials
 from . import synth as synth_service
 from . import voices as voice_service
+from .sampling import SamplingParams
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
 _VARIANT_RE = re.compile(r"^[A-Za-z0-9_-]{2,96}$")
@@ -69,7 +71,9 @@ def validate_variant(value: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# 本机书架：tests/outside、data/novels，或 NOVEL_TTS_NOVELS_DIR（分号分隔）
+# 本机书架：data/novels，或 NOVEL_TTS_NOVELS_DIR（分号分隔）。
+# 测试用小说放在独立目录时，只通过 NOVEL_TTS_NOVELS_DIR 显式指定，
+# 不作为默认书架，避免测试书籍进入正常朗读/消费流程。
 # --------------------------------------------------------------------------- #
 def novel_roots() -> list[Path]:
     roots: list[Path] = []
@@ -81,7 +85,7 @@ def novel_roots() -> list[Path]:
         p = Path(part).expanduser()
         if p.is_dir():
             roots.append(p.resolve())
-    for default in (paths.PROJECT_ROOT / "tests" / "outside", paths.data_dir() / "novels"):
+    for default in (paths.data_dir() / "novels",):
         if default.is_dir():
             resolved = default.resolve()
             if resolved not in roots:
@@ -1012,14 +1016,56 @@ def generation_busy() -> bool:
 
 def _public_job(job: dict) -> dict:
     out = {k: v for k, v in job.items() if k not in {"stop_event", "stop_requested", "started_at_ts"}}
-    out["running"] = job.get("status") == "running"
+    running = job.get("status") == "running"
+    out["running"] = running
+    synth_done = int(out.get("synth_done") or 0)
+    out["chunks_total"] = int(out.get("total") or 0)
+    out["chunks_done"] = synth_done
+    out["task_chunks_total"] = out["chunks_total"]
+    out["task_chunks_done"] = synth_done
+    if "pending_chars" in out:
+        out["task_chars_total"] = int(out.get("pending_chars") or 0)
+    else:
+        # 兼容旧任务：没有 pending_chars 时按"总字数减已有字数"估出本次待合成量
+        out["task_chars_total"] = max(
+            0, int(out.get("total_chars") or 0) - int(out.get("done_chars") or 0)
+        )
+    out["task_chars_done"] = int(out.get("task_chars_done") or 0)
+    if "pending_sentences" in out:
+        out["task_sentences_total"] = int(out.get("pending_sentences") or 0)
+        out["task_sentences_done"] = int(out.get("task_sentences_done") or 0)
+    else:
+        out["task_sentences_total"] = None
+        out["task_sentences_done"] = None
+    out["intermediate_chunks"] = max(0, synth_done - int(out.get("done") or 0))
+    out["intermediate_sentences"] = max(
+        0, int(out.get("task_sentences_done") or 0) - int(out.get("saved_sentences") or 0)
+    )
+    out["intermediate_chars"] = max(
+        0, out["task_chars_done"] - int(out.get("saved_chars") or 0)
+    )
+    rtf_audio_ms = int(out.get("rtf_audio_ms") or 0)
+    out["rtf"] = (
+        round(int(out.get("rtf_synth_ms") or 0) / rtf_audio_ms, 4)
+        if rtf_audio_ms > 0
+        else None
+    )
     started = job.get("started_at_ts")
-    if out["running"] and started:
+    if running and started:
         elapsed = max(0.0, time.time() - float(started))
         out["elapsed_sec"] = round(elapsed, 1)
-        done = int(out.get("done") or 0)
-        remaining = max(0, int(out.get("total") or 0) - done)
-        out["eta_sec"] = round(elapsed / done * remaining, 1) if done > 0 else None
+        pending_chars = out["task_chars_total"]
+        run_done_chars = out["task_chars_done"]
+        eta = None
+        if pending_chars > 0 and run_done_chars > 0:
+            eta = elapsed / run_done_chars * max(0, pending_chars - run_done_chars)
+        if eta is None:
+            batch = out.get("batch") or {}
+            batch_done = int(batch.get("done") or 0)
+            batch_total = int(batch.get("total") or 0)
+            if batch_done > 0 and batch_total > batch_done:
+                eta = elapsed / batch_done * (batch_total - batch_done)
+        out["eta_sec"] = round(eta, 1) if eta is not None else None
     return out
 
 
@@ -1175,7 +1221,8 @@ def job_state(book_id: str, variant: str | None = None) -> dict | None:
         variant = resolve_variant(book_id)
     if not variant:
         return None
-    return _load_job_file(book_id, variant)
+    loaded = _load_job_file(book_id, variant)
+    return _public_job(loaded) if loaded else None
 
 
 def _stop_event(job: dict) -> threading.Event:
@@ -1323,20 +1370,79 @@ def start_job(
             tasks, skipped = _build_tasks(book_id, view, variant, order, overwrite)
             chunk_sentences = int(view.get("__chunk_sentences") or _chunk_sentences_default())
             total_chars = 0
+            total_sentences = 0
             for index in order:
                 chapter_meta = (meta.get("chapters") or {}).get(str(index)) or {}
-                total_chars += sum(
-                    len(sentence) for sentence in (chapter_meta.get("sentences") or [])
+                chapter_sentences = chapter_meta.get("sentences") or []
+                total_chars += sum(len(sentence) for sentence in chapter_sentences)
+                total_sentences += sum(
+                    1 for sentence in chapter_sentences if str(sentence or "").strip()
                 )
             pending_chars = 0
+            pending_sentences = 0
             for chapter, chunk in tasks:
                 chapter_meta = (meta.get("chapters") or {}).get(str(chapter)) or {}
                 sentences = chapter_meta.get("sentences") or []
                 first = chunk * chunk_sentences
-                pending_chars += sum(
-                    len(sentence)
-                    for sentence in sentences[first : first + chunk_sentences]
+                chunk_sentences_list = sentences[first : first + chunk_sentences]
+                pending_chars += sum(len(sentence) for sentence in chunk_sentences_list)
+                pending_sentences += sum(
+                    1 for sentence in chunk_sentences_list if str(sentence or "").strip()
                 )
+            # 续跑参数自动沿用：同一个 variant 目录下，只要本次待生成的块有
+            # 本地 .part 中间文件，就读取其中记录的合成参数（音色/语速已由
+            # variant 目录保证；这里补 engine/采样/自动标注/采样率）。
+            # 目录匹配章节块、块内 hash 再由 partials 校验，不会拿错数据。
+            partial_dir_for_job = _variant_dir(book_id, variant) / "partial"
+            partial_files = [
+                part
+                for chapter, chunk in tasks
+                if (part := partials.part_path(partial_dir_for_job, chapter, chunk)).exists()
+            ]
+            job_sampling = SamplingParams.defaults()
+            job_auto_markup = True
+            job_sample_rate = int(settings.sample_rate)
+            resume_partial_chunks = len(partial_files)
+            hist_params: dict | None = None
+            if partial_files:
+                latest = max(partial_files, key=lambda path: path.stat().st_mtime)
+                header = partials.read_header(latest)
+                candidate = header.get("params") if isinstance(header, dict) else None
+                if isinstance(candidate, dict) and str(candidate.get("voice_id") or "") == voice.voice_id:
+                    hist_params = candidate
+                if hist_params is None:
+                    try:
+                        prev_job = _load_job_file(book_id, variant)
+                    except (OSError, ValueError):
+                        prev_job = None
+                    if isinstance(prev_job, dict):
+                        hist_params = {
+                            "engine": prev_job.get("engine"),
+                            "sampling": prev_job.get("sampling"),
+                            "auto_markup": prev_job.get("auto_markup"),
+                            "sample_rate": prev_job.get("sample_rate"),
+                        }
+            if isinstance(hist_params, dict):
+                hist_sampling = hist_params.get("sampling")
+                if isinstance(hist_sampling, dict):
+                    try:
+                        job_sampling = SamplingParams.coerce(
+                            hist_sampling, base=SamplingParams.defaults()
+                        )
+                    except (TypeError, ValueError):
+                        pass
+                if isinstance(hist_params.get("auto_markup"), bool):
+                    job_auto_markup = bool(hist_params["auto_markup"])
+                try:
+                    sample_rate_value = int(hist_params.get("sample_rate") or 0)
+                except (TypeError, ValueError):
+                    sample_rate_value = 0
+                if sample_rate_value > 0:
+                    job_sample_rate = sample_rate_value
+                hist_engine = str(hist_params.get("engine") or "").strip()
+                if engine is None and hist_engine:
+                    engine_name = hist_engine
+                    entry["engine"] = hist_engine
             job: dict[str, Any] = {
                 "book_id": book_id,
                 "variant_id": variant,
@@ -1344,6 +1450,10 @@ def start_job(
                 "voice_id": voice.voice_id,
                 "voice_name": voice.name,
                 "engine": engine_name or "",
+                "sampling": job_sampling.canonical(),
+                "auto_markup": bool(job_auto_markup),
+                "sample_rate": int(job_sample_rate),
+                "resume_partial_chunks": int(resume_partial_chunks),
                 "speed": float(speed),
                 "overwrite": bool(overwrite),
                 "format": output_profile["format"],
@@ -1356,6 +1466,19 @@ def start_job(
                 "done": 0,
                 "total_chars": total_chars,
                 "done_chars": max(0, total_chars - pending_chars),
+                "total_sentences": total_sentences,
+                "done_sentences": max(0, total_sentences - pending_sentences),
+                "pending_chars": pending_chars,
+                "pending_sentences": pending_sentences,
+                "task_chars_done": 0,
+                "task_sentences_done": 0,
+                "saved_chars": 0,
+                "saved_sentences": 0,
+                "synth_done": 0,
+                "synth_batches_done": 0,
+                "synth_batches_total": 0,
+                "rtf_synth_ms": 0,
+                "rtf_audio_ms": 0,
                 "skipped": skipped,
                 "done_chapters": 0,
                 "total_chapters": len(order),
@@ -1419,17 +1542,37 @@ def start_job(
 
 
 def _reader_group_sentences() -> int:
-    """一次引擎调用合并多少句（跨块）。默认按批大小放大句子池，便于按长度分桶。"""
+    """一次引擎调用合并多少句（跨块、跨章节）。默认按批大小放大句子池，便于按长度分桶。"""
     raw = (os.environ.get("NOVEL_TTS_READER_GROUP_SENTENCES") or "").strip()
     if raw:
         try:
             return max(1, min(512, int(raw)))
         except ValueError:
             pass
-    # 每个句池完成就落盘一批块，池子太大时一旦中途出错/卡住会丢掉整池进度，
-    # 页面上的「已合成」也长时间不动。默认 2×批大小（批 32 → 约 70 句/池），
-    # 仍能按长度排序吃满 GPU，同时每隔几十秒就有阶段性落盘。
-    return max(16, min(256, int(getattr(settings, "batch_size", 6)) * 2))
+    # 句池按“句子数”填满，不按章节截断：短章节会自动和前后章节合进同一个池，
+    # 整池按句长统一排序后再切批，长句不会因为章节边界而单独落进尾批。
+    # 默认 6×批大小（批 32 → 192 句/池），与 README / 说明文档保持一致；
+    # 池子越大长尾越平、吞吐越高，但首块之后的落盘和停止响应也会相应变慢。
+    return max(32, min(256, int(getattr(settings, "batch_size", 6)) * 6))
+
+
+def _reader_window_chars() -> int:
+    """任务级长度排序一次处理多少字符；0 表示整个任务一个窗口（默认）。
+
+    默认整任务排序，片段音频会即时写入临时文件，不占内存；单块未凑齐的片段
+    临时落盘，块凑齐后立刻读回组装并删除。`NOVEL_TTS_READER_WINDOW_CHARS`
+    设为正数时才按字符切窗（便于限制临界磁盘占用或做分段）。
+    """
+    raw = (os.environ.get("NOVEL_TTS_READER_WINDOW_CHARS") or "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            return 0
+        if value <= 0:
+            return 0
+        return max(2000, min(2_000_000, value))
+    return 0
 
 
 def _run_job(
@@ -1445,8 +1588,12 @@ def _run_job(
 ) -> None:
     job = _JOBS.get(book_id) or {}
     event = _stop_event(job)
+    job_sampling = job.get("sampling") if isinstance(job.get("sampling"), dict) else None
+    job_auto_markup = bool(job.get("auto_markup", True))
+    job_sample_rate = int(job.get("sample_rate") or settings.sample_rate)
     chunk_sentences = max(1, int(chunk_sentences or _chunk_sentences_default()))
     output_profile = output_profile or reader_profile()
+    partial_dir = _variant_dir(book_id, variant) / "partial"
     ready_chapters: set[int] = set()
     status = "running"
     message = ""
@@ -1487,6 +1634,8 @@ def _run_job(
                         chunk_sentences,
                         output_profile=output_profile,
                     )
+                    # 最终块已原子落盘：这一块的中间片段文件不再需要，删掉。
+                    partials.discard(partial_dir, chapter, chunk)
                     try:
                         estimate_service.record_manifest(manifest)
                     except Exception:  # noqa: BLE001
@@ -1503,8 +1652,11 @@ def _run_job(
                             ready_chapters.add(chapter)
                             job["done_chapters"] = len(ready_chapters)
                         job["done"] = int(job.get("done", 0)) + 1
-                        job["done_chars"] = int(job.get("done_chars", 0)) + sum(
+                        job["saved_chars"] = int(job.get("saved_chars", 0)) + sum(
                             len(sentence) for sentence in sentences
+                        )
+                        job["saved_sentences"] = int(job.get("saved_sentences", 0)) + sum(
+                            1 for sentence in sentences if str(sentence or "").strip()
                         )
                         job["last_elapsed_ms"] = result.elapsed_ms
                         job["saving"] = None
@@ -1533,6 +1685,23 @@ def _run_job(
             raise RuntimeError("写入朗读语料失败")
 
     try:
+        # 模型加载/预热是进程级一次性的（引擎缓存模型，_WARMED 只预热一次）。
+        # 在开始逐块计时前把它做完：这段耗时仍算在任务 elapsed_sec 里，
+        # 但不混进首块 RTF；调用是幂等的，服务启动时已预热好则几乎不耗时。
+        try:
+            from ..engines import get_engine  # noqa: PLC0415
+
+            engine_obj = get_engine(engine_name or getattr(voice, "engine_hint", None))
+            warmup = getattr(engine_obj, "warmup", None)
+            if callable(warmup):
+                speaker = str((getattr(voice, "design", None) or {}).get("speaker") or "").strip()
+                if getattr(engine_obj, "name", "") == "qwen3tts":
+                    # 预置音色只用 CustomVoice；克隆音色首次需要 Base 模型。
+                    warmup(preload="custom" if speaker else "base")
+                else:
+                    warmup()
+        except Exception:  # noqa: BLE001  预热失败不能阻断正常生成
+            pass
         # 第一次用这个音色（或这个语速/引擎）生成时，先扫历史；没有历史耗时样本
         # 就执行一次很短的合成评估，后续预估接口和消费者都能立刻拿到较准的系数。
         try:
@@ -1546,11 +1715,23 @@ def _run_job(
         except Exception:  # noqa: BLE001  评估失败不能阻断正常生成
             pass
         group_target = _reader_group_sentences()
+        window_chars = _reader_window_chars()
+        use_stream = not settings.reader_use_cache
         task_index = 0
         stopped = False
-        # 第一个块单独先合成：首块音频几秒内就能落盘试听，不必等整个 ~200 句
-        # 的合并批（要几十秒）合成完。之后的块照常合并吃满批，总时间基本不变。
-        first_batch = True
+
+        def _mark_current(entry: tuple) -> None:
+            chapter, chunk, _first, _sentences, meta_chapter = entry
+            with _JOBS_LOCK:
+                job["current"] = {
+                    "chapter": chapter,
+                    "chunk": chunk,
+                    "title": meta_chapter.get("title", ""),
+                }
+                job["current_title"] = meta_chapter.get("title", "")
+                job["updated_at"] = now_iso()
+                _save_job(book_id, variant, job)
+
         while task_index < len(tasks):
             _fail_if_writer_failed()
             if locate(book_id) is None:
@@ -1561,6 +1742,117 @@ def _run_job(
                 stopped = True
                 message = "已停止"
                 break
+            if use_stream:
+                # 任务级长度排序：按字符窗口把任务切成大窗（可跨几十个章节），
+                # 整窗按句长排序后再切批；块一凑齐就回调写盘，内存只保留未凑齐的块。
+                window: list[tuple[int, int, int, list[str], dict]] = []
+                window_char_count = 0
+                while task_index < len(tasks) and (
+                    window_chars <= 0 or not window or window_char_count < window_chars
+                ):
+                    chapter, chunk = tasks[task_index]
+                    task_index += 1
+                    meta_chapter = (meta.get("chapters") or {}).get(str(chapter))
+                    if not meta_chapter:
+                        continue
+                    first = chunk * chunk_sentences
+                    sentences = (meta_chapter.get("sentences") or [])[
+                        first : first + chunk_sentences
+                    ]
+                    if not sentences:
+                        continue
+                    window.append((chapter, chunk, first, sentences, meta_chapter))
+                    window_char_count += sum(len(sentence) for sentence in sentences)
+                if not window:
+                    continue
+                _mark_current(window[0])
+                window_chunk_count = len(window)
+                base_sentences = int(job.get("done_sentences") or 0)
+                base_chars = int(job.get("done_chars") or 0)
+                base_rtf_synth = int(job.get("rtf_synth_ms") or 0)
+                base_rtf_audio = int(job.get("rtf_audio_ms") or 0)
+                job_total_sentences = int(job.get("total_sentences") or 0)
+                job_total_chars = int(job.get("total_chars") or 0)
+                base_task_sentences = int(job.get("task_sentences_done") or 0)
+                base_task_chars = int(job.get("task_chars_done") or 0)
+                job_pending_sentences = int(job.get("pending_sentences") or 0)
+                job_pending_chars = int(job.get("pending_chars") or 0)
+                base_batch_done = int(job.get("synth_batches_done") or 0)
+                base_batch_total = int(job.get("synth_batches_total") or 0)
+
+                def _window_progress(done_units: int, total_units: int) -> None:
+                    with _JOBS_LOCK:
+                        job["batch"] = {
+                            "done": int(done_units),
+                            "total": int(total_units),
+                            "chunks": window_chunk_count,
+                        }
+                        job["updated_at"] = now_iso()
+                        _save_job(book_id, variant, job)
+
+                def _on_group(group_index: int, result) -> None:
+                    with _JOBS_LOCK:
+                        job["synth_done"] = int(job.get("synth_done", 0)) + 1
+                    entry = window[group_index]
+                    write_queue.put(
+                        ((entry[0], entry[1], entry[2], entry[3], entry[4]), result)
+                    )
+
+                def _on_stats(
+                    done_sentences: int,
+                    done_chars: int,
+                    synth_ms: int,
+                    audio_ms: int,
+                ) -> None:
+                    with _JOBS_LOCK:
+                        job["done_sentences"] = min(
+                            job_total_sentences, base_sentences + int(done_sentences)
+                        )
+                        job["done_chars"] = min(
+                            job_total_chars, base_chars + int(done_chars)
+                        )
+                        job["rtf_synth_ms"] = base_rtf_synth + int(synth_ms)
+                        job["rtf_audio_ms"] = base_rtf_audio + int(audio_ms)
+                        job["task_sentences_done"] = min(
+                            job_pending_sentences,
+                            base_task_sentences + int(done_sentences),
+                        )
+                        job["task_chars_done"] = min(
+                            job_pending_chars, base_task_chars + int(done_chars)
+                        )
+                        job["updated_at"] = now_iso()
+
+                def _on_batches(done_batches: int, total_batches: int) -> None:
+                    with _JOBS_LOCK:
+                        job["synth_batches_done"] = base_batch_done + int(done_batches)
+                        job["synth_batches_total"] = base_batch_total + int(total_batches)
+                        job["updated_at"] = now_iso()
+
+                outcome = synth_service.synthesize_groups_streaming(
+                    [entry[3] for entry in window],
+                    voice,
+                    speed=speed,
+                    engine_name=engine_name,
+                    sample_rate=job_sample_rate,
+                    sampling=job_sampling,
+                    auto_markup=job_auto_markup,
+                    progress=_window_progress,
+                    on_group=_on_group,
+                    on_stats=_on_stats,
+                    on_batches=_on_batches,
+                    should_stop=event.is_set,
+                    partial_dir=partial_dir,
+                    group_keys=[(entry[0], entry[1]) for entry in window],
+                )
+                with _JOBS_LOCK:
+                    job.pop("batch", None)
+                    job["updated_at"] = now_iso()
+                _fail_if_writer_failed()
+                if outcome.get("stopped"):
+                    stopped = True
+                    message = "已停止"
+                    break
+                continue
             # 把相邻的多个块并成一次引擎调用：块文件仍按原粒度落盘，但 GPU 能在一个
             # 大句池里按长度分桶、把批吃满（批 32 下比逐块 10 句快近一倍）。
             batch: list[tuple[int, int, int, list[str], dict]] = []
@@ -1577,21 +1869,9 @@ def _run_job(
                     continue
                 batch.append((chapter, chunk, first, sentences, meta_chapter))
                 batch_sentences += len(sentences)
-                if first_batch:
-                    break
             if not batch:
                 continue
-            first_batch = False
-            head_chapter, head_chunk, _head_first, _head_sentences, head_meta = batch[0]
-            with _JOBS_LOCK:
-                job["current"] = {
-                    "chapter": head_chapter,
-                    "chunk": head_chunk,
-                    "title": head_meta.get("title", ""),
-                }
-                job["current_title"] = head_meta.get("title", "")
-                job["updated_at"] = now_iso()
-                _save_job(book_id, variant, job)
+            _mark_current(batch[0])
 
             def _batch_progress(done_units: int, total_units: int) -> None:
                 # 跨块合并后一次引擎调用可能几百句、要几十秒；把批内进度写进
@@ -1610,7 +1890,9 @@ def _run_job(
                 voice,
                 speed=speed,
                 engine_name=engine_name,
-                sample_rate=settings.sample_rate,
+                sample_rate=job_sample_rate,
+                sampling=job_sampling,
+                auto_markup=job_auto_markup,
                 # 块文件本身就是持久化结果（带文本哈希校验），默认不再往合成缓存里
                 # 复制一份：同一段音频存两遍，等于把体积直接翻倍。
                 use_cache=settings.reader_use_cache,
@@ -1620,6 +1902,35 @@ def _run_job(
                 job.pop("batch", None)
                 job["updated_at"] = now_iso()
             _fail_if_writer_failed()
+            with _JOBS_LOCK:
+                for (_chapter, _chunk, _first, sentences, _meta), result in zip(batch, results):
+                    job["synth_done"] = int(job.get("synth_done", 0)) + 1
+                    job["done_sentences"] = min(
+                        int(job.get("total_sentences") or 0),
+                        int(job.get("done_sentences") or 0) + len(result.segments),
+                    )
+                    job["done_chars"] = min(
+                        int(job.get("total_chars") or 0),
+                        int(job.get("done_chars") or 0)
+                        + sum(len(sentence) for sentence in sentences),
+                    )
+                    job["rtf_synth_ms"] = int(job.get("rtf_synth_ms") or 0) + int(
+                        result.elapsed_ms or 0
+                    )
+                    job["task_sentences_done"] = min(
+                        int(job.get("pending_sentences") or 0),
+                        int(job.get("task_sentences_done") or 0) + len(result.segments),
+                    )
+                    job["task_chars_done"] = min(
+                        int(job.get("pending_chars") or 0),
+                        int(job.get("task_chars_done") or 0)
+                        + sum(len(sentence) for sentence in sentences),
+                    )
+                    if result.sample_rate:
+                        job["rtf_audio_ms"] = int(job.get("rtf_audio_ms") or 0) + int(
+                            round(len(result.audio) / result.sample_rate * 1000)
+                        )
+                job["updated_at"] = now_iso()
             for (chapter, chunk, first, sentences, meta_chapter), result in zip(batch, results):
                 _fail_if_writer_failed()
                 write_queue.put(((chapter, chunk, first, sentences, meta_chapter), result))
@@ -1633,6 +1944,25 @@ def _run_job(
         message = f"{type(exc).__name__}: {exc}"[:500]
     finally:
         with _JOBS_LOCK:
+            job["elapsed_sec"] = round(
+                max(0.0, time.time() - float(job.get("started_at_ts") or time.time())), 1
+            )
+            if status == "done":
+                job["done_chars"] = int(job.get("total_chars") or job.get("done_chars") or 0)
+                job["done_sentences"] = int(
+                    job.get("total_sentences") or job.get("done_sentences") or 0
+                )
+                job["task_chars_done"] = int(
+                    job.get("pending_chars") or job.get("task_chars_done") or 0
+                )
+                job["task_sentences_done"] = int(
+                    job.get("pending_sentences") or job.get("task_sentences_done") or 0
+                )
+                job["saved_chars"] = int(job.get("pending_chars") or job.get("saved_chars") or 0)
+                job["saved_sentences"] = int(
+                    job.get("pending_sentences") or job.get("saved_sentences") or 0
+                )
+                job["synth_done"] = int(job.get("total") or job.get("synth_done") or 0)
             job["current"] = None
             job.pop("batch", None)
         # 收尾写盘线程：把已经合成的块都写完（失败时写手会丢弃剩余项并退出），
@@ -3400,6 +3730,7 @@ def corpus_detail(book_id: str) -> dict:
     voices.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
     voices.sort(key=lambda item: not item.get("default"))
     job = _active_job(book_id)
+    partial_files, partial_bytes = _partial_stats(directory)
     return {
         "book_id": book_id,
         "name": meta.get("name", ""),
@@ -3410,6 +3741,80 @@ def corpus_detail(book_id: str) -> dict:
         "voices": voices,
         "active_job": job,
         "generating": bool(job and job.get("status") == "running"),
+        "partial_files": partial_files,
+        "partial_bytes": partial_bytes,
+    }
+
+
+def _partial_stats(directory: Path | None) -> tuple[int, int]:
+    """本书所有音色版本下未最终落盘的中间文件数量与字节数。"""
+    if directory is None:
+        return 0, 0
+    roots = [directory / "partial"]
+    voices_root = directory / "voices"
+    if voices_root.is_dir():
+        roots.extend(
+            child / "partial" for child in voices_root.iterdir() if child.is_dir()
+        )
+    files = 0
+    total = 0
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for entry in root.rglob("*"):
+            if not entry.is_file():
+                continue
+            try:
+                total += entry.stat().st_size
+                files += 1
+            except OSError:
+                continue
+    return files, total
+
+
+def delete_partials(book_id: str) -> dict:
+    """删除本书所有音色版本下未最终落盘的中间生成数据（`.part` 文件）。"""
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    with _JOBS_LOCK:
+        job = _JOBS.get(book_id)
+        if job is not None and job.get("status") == "running":
+            raise RuntimeError("这本书正在生成朗读语料，先停止任务再删除中间生成数据")
+    directory = locate(book_id)
+    if directory is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    roots = [directory / "partial"]
+    voices_root = directory / "voices"
+    if voices_root.is_dir():
+        roots.extend(
+            child / "partial" for child in voices_root.iterdir() if child.is_dir()
+        )
+    deleted_files = 0
+    deleted_dirs = 0
+    freed_bytes = 0
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for entry in root.rglob("*"):
+            if not entry.is_file():
+                continue
+            try:
+                freed_bytes += entry.stat().st_size
+                deleted_files += 1
+            except OSError:
+                continue
+        try:
+            shutil.rmtree(root)
+            deleted_dirs += 1
+        except OSError as exc:
+            raise RuntimeError(f"删除中间生成数据失败: {exc}") from exc
+    return {
+        "book_id": book_id,
+        "deleted_files": deleted_files,
+        "deleted_dirs": deleted_dirs,
+        "freed_bytes": freed_bytes,
     }
 
 
@@ -3791,5 +4196,30 @@ def list_books() -> list[dict]:
                 "updated_at": entry.get("updated_at", ""),
             }
         )
+    # 外部消费端按自己的 book_id 重复登记同一本书时（内容 md5 相同），列表只保留
+    # 有语料/最近更新的那一本，避免页面把同一本书显示成多本。
+    deduped: list[dict] = []
+    by_md5: dict[str, int] = {}
+    for item in items:
+        md5 = str(item.get("md5") or "").strip()
+        if not md5:
+            deduped.append(item)
+            continue
+        pos = by_md5.get(md5)
+        if pos is None:
+            by_md5[md5] = len(deduped)
+            deduped.append(item)
+        elif _book_list_rank(item) > _book_list_rank(deduped[pos]):
+            deduped[pos] = item
+    items = deduped
     items.sort(key=lambda item: item["updated_at"], reverse=True)
     return items
+
+
+def _book_list_rank(item: dict) -> tuple[int, int, str]:
+    """重复内容时选哪一本：优先有音色版本、有默认音色、最近更新。"""
+    return (
+        int(item.get("variants") or 0),
+        1 if item.get("voice_id") else 0,
+        str(item.get("updated_at") or ""),
+    )

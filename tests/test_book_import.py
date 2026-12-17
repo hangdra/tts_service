@@ -106,6 +106,34 @@ def test_import_reuses_existing_book_by_signature(client: TestClient) -> None:
     assert sum(1 for book in books if book.get("md5") == original["md5"]) == 1
 
 
+def test_books_list_dedupes_same_content_registered_twice(client: TestClient) -> None:
+    """同一本书被外部客户端用两个 book_id 登记时，书列表只显示一本。"""
+    chapters = [
+        {
+            "index": 0,
+            "title": "第一章 去重",
+            "sentences": ["同一本书不应该在服务端书籍列表里出现两次。"],
+        }
+    ]
+    payload = {"name": "去重测试", "total": 1, "chapters": chapters}
+    book_ids = ("bk_dedupe_one", "bk_dedupe_two")
+    try:
+        md5s = []
+        for book_id in book_ids:
+            resp = client.put(f"/api/v1/reader/books/{book_id}", json=payload)
+            assert resp.status_code == 200, resp.text
+            md5s.append(resp.json()["md5"])
+        assert md5s[0] == md5s[1]
+        books = client.get("/api/v1/reader/books").json()["books"]
+        assert sum(1 for book in books if book.get("md5") == md5s[0]) == 1
+        # 两个 book_id 本身仍然可以单独访问，只是列表里折叠成一本
+        for book_id in book_ids:
+            assert client.get(f"/api/v1/reader/books/{book_id}/status").status_code == 200
+    finally:
+        for book_id in book_ids:
+            client.delete(f"/api/v1/reader/books/{book_id}")
+
+
 def test_active_job_endpoint_returns_running_job(
     client: TestClient, monkeypatch
 ) -> None:
@@ -209,7 +237,13 @@ def test_server_batch_page_is_available_without_download_stats(
     assert "开始合成" in html
     assert "每千字耗时" in html
     assert "实时率 RTF" in html
-    assert "合成朗读花费时间 ÷ 合成的语料可播放时长" in html
+    assert "纯合成耗时 ÷ 合成的语料可播放时长" in html
+    assert "合成语料句子" in html
+    assert "合成字数" in html
+    assert "sentenceLine" in html
+    assert "中间态完成数据" in html
+    assert "intermediateStat" in html
+    assert "chapterStat" not in html
     assert "本地已有数据" in html
     assert "当前批" in html
     assert "句末停顿" in html

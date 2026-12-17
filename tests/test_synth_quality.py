@@ -134,6 +134,119 @@ def test_synthesize_groups_reports_progress_per_batch(monkeypatch) -> None:
     assert all(result.audio.size > 0 for result in results)
 
 
+def test_background_synth_waits_while_interactive_request_pending() -> None:
+    import threading
+    import time
+
+    engine = _BatchSpy()
+    synth.interactive_begin()
+    out: dict[str, list] = {}
+
+    def run() -> None:
+        out["pieces"] = synth._synth_pieces(
+            ["一句。"], engine, _voice(), 1.0, SR, background=True
+        )
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        time.sleep(0.1)
+        assert engine.batches == []
+    finally:
+        synth.interactive_end()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert len(out["pieces"]) == 1
+
+
+def test_synthesize_groups_streaming_sorts_across_groups(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    engine = _BatchSpy()
+    monkeypatch.setattr(synth, "_engine_for", lambda voice, name: engine)
+    monkeypatch.setattr(synth, "settings", SimpleNamespace(batch_size=2))
+    groups = [["短。", "很长很长的一句话。"], ["中等长度句子。"]]
+    got: dict[int, object] = {}
+    progress: list[tuple[int, int]] = []
+    outcome = synth.synthesize_groups_streaming(
+        groups,
+        _voice(),
+        on_group=lambda index, result: got.__setitem__(index, result),
+        progress=lambda done, total: progress.append((done, total)),
+    )
+    assert outcome["stopped"] is False
+    assert len(got) == 2
+    # 跨组全局按长度排序：短句 + 中等句一批，最长句一批
+    assert engine.batches == [["短。", "中等长度句子。"], ["很长很长的一句话。"]]
+    assert [seg.text for seg in got[0].segments] == groups[0]
+    assert [seg.text for seg in got[1].segments] == groups[1]
+    assert progress == [(2, 3), (3, 3)]
+
+
+def test_synthesize_groups_streaming_stops_before_first_batch(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    engine = _BatchSpy()
+    monkeypatch.setattr(synth, "_engine_for", lambda voice, name: engine)
+    monkeypatch.setattr(synth, "settings", SimpleNamespace(batch_size=2))
+    got: list[int] = []
+    outcome = synth.synthesize_groups_streaming(
+        [["一句。"]],
+        _voice(),
+        on_group=lambda index, _result: got.append(index),
+        should_stop=lambda: True,
+    )
+    assert outcome["stopped"] is True
+    assert got == []
+    assert engine.batches == []
+
+
+def test_streaming_reuses_persisted_parts_after_stop(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    engine = _BatchSpy()
+    monkeypatch.setattr(synth, "_engine_for", lambda voice, name: engine)
+    monkeypatch.setattr(synth, "settings", SimpleNamespace(batch_size=2))
+    groups = [["短。", "这一句更长一些。"], ["第三句。"]]
+    keys = [(0, 0), (1, 0)]
+    partial_dir = tmp_path / "partial"
+    stop = [False]
+
+    def stop_after_first_batch(_done: int, _total: int) -> None:
+        stop[0] = True
+
+    first = synth.synthesize_groups_streaming(
+        groups,
+        _voice(),
+        partial_dir=partial_dir,
+        group_keys=keys,
+        progress=stop_after_first_batch,
+        should_stop=lambda: stop[0],
+    )
+    assert first["stopped"] is True
+    assert len(engine.batches) == 1
+    assert list(partial_dir.glob("*.part"))
+
+    resumed_engine = _BatchSpy()
+    monkeypatch.setattr(synth, "_engine_for", lambda voice, name: resumed_engine)
+    got: dict[int, object] = {}
+    batch_progress: list[tuple[int, int]] = []
+    second = synth.synthesize_groups_streaming(
+        groups,
+        _voice(),
+        partial_dir=partial_dir,
+        group_keys=keys,
+        on_group=lambda index, result: got.__setitem__(index, result),
+        on_batches=lambda done, total: batch_progress.append((done, total)),
+    )
+    assert second["stopped"] is False
+    assert sorted(got) == [0, 1]
+    # 第一次停止时“短。”和“第三句。”已落中间文件；第二次只补缺的那一句
+    assert resumed_engine.batches == [["这一句更长一些。"]]
+    # 排序后的批次仍按全部片段固定：第一批复用缓存，第二批补最长句
+    assert batch_progress == [(0, 2), (1, 2), (2, 2)]
+
+
 class _SeedFlakyEngine(TTSEngine):
     name = "seed-flaky"
     version = "1"

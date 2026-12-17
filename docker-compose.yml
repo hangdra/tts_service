@@ -57,6 +57,4 @@ services:
       - ./data/dict:/app/data/dict
       - ./data/logs:/app/data/logs
       - ./data/novels:/app/data/novels
-      # 示例小说；预生成会写 <书名>.readaloud/ 到旁边，所以要可写
-      - ./tests/outside:/app/tests/outside
       - ./exports:/app/exports

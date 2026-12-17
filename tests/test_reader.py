@@ -75,17 +75,28 @@ def _wait_job(client: TestClient, timeout: float = 30.0) -> dict:
     raise AssertionError(f"任务超时: {last}")
 
 
-def test_shelf_lists_local_novels(client: TestClient) -> None:
+def test_shelf_lists_local_novels(client: TestClient, tmp_path: Path, monkeypatch) -> None:
+    shelf_dir = tmp_path / "novels"
+    shelf_dir.mkdir()
+    novel_file = shelf_dir / "测试小说.txt"
+    novel_file.write_text(
+        "第一章 起\n天黑了下来，风从山谷里吹过。\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("NOVEL_TTS_NOVELS_DIR", str(shelf_dir))
     shelf = client.get("/api/v1/reader/shelf").json()
+    assert str(shelf_dir.resolve()) in shelf["roots"]
+    assert not any(
+        "tests/outside" in root.replace("\\", "/") for root in shelf["roots"]
+    ), shelf["roots"]
     names = [item["name"] for item in shelf["novels"]]
-    assert any("昆仑" in name for name in names), names
-    novel = next(item for item in shelf["novels"] if "昆仑" in item["name"])
+    assert "测试小说" in names, names
+    novel = next(item for item in shelf["novels"] if item["name"] == "测试小说")
     full = client.get(f"/api/v1/reader/shelf/{novel['id']}")
     assert full.status_code == 200
     payload = full.json()
     assert payload["name"] == novel["name"]
-    assert "蜀道难" in payload["text"]
-    assert len(payload["text"]) > 1000
+    assert "第一章 起" in payload["text"]
+    assert "风从山谷里吹过" in payload["text"]
 
 
 def test_status_404_before_register(client: TestClient) -> None:

@@ -126,7 +126,6 @@ docker version
 | `data/cache/` | `/app/data/cache` | 内容寻址音频缓存（同一句第二次 7 ms 命中） |
 | `data/logs/` | `/app/data/logs` | 服务日志 |
 | `data/db/`、`data/dict/`、`data/novels/` | 同名 | 预留 / 拼音词典 / 书架小说 |
-| `tests/outside/` | `/app/tests/outside` | 示例小说；预生成会在小说旁写 `<书名>.readaloud/`，所以要可写 |
 | `exports/` | `/app/exports` | 导出的测试音频 |
 | `data/models/` | `/app/data/models` | 仅 `mount` 模式挂载（`copy` 模式在镜像里） |
 
@@ -203,7 +202,7 @@ docker run --rm novel-tts:local doctor
 | 一直 `unhealthy` | 首次启动要加载并预热两套 0.6B；用 `-Action logs` 看，300 s 内仍不过再排查 |
 | 合成比原生慢很多 | 没带 `docker-compose.gpu.yml`（`docker compose up` 手敲容易漏）→ 用 `docker_run.ps1`；或 `GRAPH_MAX_FRAMES` 太小导致批 8+ 回退 |
 | 端口被占 | `-Port 8788` 换宿主机端口 |
-| 写文件权限错误（Linux 宿主机） | 容器以 uid 1000 运行：`sudo chown -R 1000:1000 data tests/outside exports` |
+| 写文件权限错误（Linux 宿主机） | 容器以 uid 1000 运行：`sudo chown -R 1000:1000 data exports` |
 
 ## 10. 手工命令（不用脚本时）
 

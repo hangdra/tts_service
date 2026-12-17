@@ -16,10 +16,13 @@ import json
 import logging
 import os
 import re
+import tempfile
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -27,12 +30,41 @@ from ..assets.model import VoiceAsset
 from ..config import settings
 from ..engines import TTSEngine, get_engine
 from ..frontend import clean, markup, normalize, segment
-from ..platform import audio
+from ..platform import audio, paths
 from . import pauses as pause_service
+from . import partials
 from . import quality, tts_cache
 from .sampling import SamplingParams
 
 logger = logging.getLogger(__name__)
+
+#: 交互式请求（阅读器逐句朗读）计数。后台整书任务在每批开始前让路，
+#: 避免“点击一句开始朗读”被后台批 32 的长句合成堵住。
+_INTERACTIVE_LOCK = threading.Lock()
+_INTERACTIVE_COUNT = 0
+_INTERACTIVE_EVENT = threading.Event()
+
+
+def interactive_begin() -> None:
+    """标记一个交互式合成请求开始（/api/v1/tts 等）。"""
+    global _INTERACTIVE_COUNT
+    with _INTERACTIVE_LOCK:
+        _INTERACTIVE_COUNT += 1
+        _INTERACTIVE_EVENT.set()
+
+
+def interactive_end() -> None:
+    """标记一个交互式合成请求结束。"""
+    global _INTERACTIVE_COUNT
+    with _INTERACTIVE_LOCK:
+        _INTERACTIVE_COUNT = max(0, _INTERACTIVE_COUNT - 1)
+        if _INTERACTIVE_COUNT == 0:
+            _INTERACTIVE_EVENT.clear()
+
+
+def interactive_pending() -> bool:
+    return _INTERACTIVE_EVENT.is_set()
+
 
 #: 文本前端 / 缓存键规则变化时递增，旧条目会自然失配而不是返回过期音频
 CACHE_PIPELINE_VERSION = 2
@@ -217,6 +249,113 @@ def _markup_signature(units: list[SpeechUnit]) -> dict | None:
     }
 
 
+def _qc_piece(
+    piece: np.ndarray,
+    sentence: str,
+    voice: VoiceAsset,
+    engine: TTSEngine,
+    speed: float,
+    sample_rate: int,
+    params: SamplingParams,
+) -> tuple[np.ndarray, int]:
+    """输出质检：首次不通过时同参重试一次，再用递增 seed 兜底。
+
+    返回 (音频, 实际额外尝试次数)；仍不通过则抛 QualityError。
+    批量合成和任务级流式调度共用这套质检，保证两条路径行为一致。
+    """
+    piece = np.asarray(piece, dtype=np.float32)
+    report = quality.check_audio(piece, sample_rate, sentence)
+    if report.ok:
+        return piece, 0
+    retries = 0
+    attempts: list[tuple[SamplingParams, np.ndarray, quality.QualityReport]] = [
+        (params, piece, report)
+    ]
+    # 1) 先用完全相同的一组采样参数（含 seed）重试一次，确认失败可复现。
+    retries += 1
+    retry = engine.synthesize(
+        sentence,
+        voice,
+        speed=speed,
+        sample_rate=sample_rate,
+        sampling=params,
+    )
+    retry = np.asarray(retry, dtype=np.float32)
+    retry_report = quality.check_audio(retry, sample_rate, sentence)
+    attempts.append((params, retry, retry_report))
+    if retry_report.ok:
+        return retry, retries
+    # 2) 固定 seed 时同参重试是确定性的，坏输出每次完全一样（例如
+    #    "□ 凤歌" + 克隆音色 seed 42 只出 0.08 s 音频）。按 seed+1…
+    #    +N 再兜底重试几次，换一条采样轨迹往往就能正常生成。
+    fallback: tuple[np.ndarray, quality.QualityReport] | None = None
+    for shift in range(1, quality.seed_retries() + 1):
+        alt_params = (
+            params
+            if params.seed is None
+            else replace(params, seed=int(params.seed) + shift)
+        )
+        retries += 1
+        alt = engine.synthesize(
+            sentence,
+            voice,
+            speed=speed,
+            sample_rate=sample_rate,
+            sampling=alt_params,
+        )
+        alt = np.asarray(alt, dtype=np.float32)
+        alt_report = quality.check_audio(alt, sample_rate, sentence)
+        attempts.append((alt_params, alt, alt_report))
+        if alt_report.ok:
+            fallback = (alt, alt_report)
+            logger.warning(
+                "质检失败，换 seed=%s 兜底成功: %r",
+                alt_params.seed,
+                sentence[:40],
+            )
+            break
+    if fallback is not None:
+        return fallback[0], retries
+    _last_params, last_piece, last_report = attempts[-1]
+    metadata = {
+        "voice_id": voice.voice_id,
+        "engine": engine.name,
+        "sampling": params.canonical(),
+        "attempts": [attempt[2].to_dict() for attempt in attempts],
+        "attempt_seeds": [attempt[0].seed for attempt in attempts],
+        "speed": speed,
+        "sample_rate": sample_rate,
+    }
+    # 首次与最后一次原始输出都保留，方便判断是参数问题还是模型/后端问题
+    raw_error = ""
+    retry_path = None
+    try:
+        first_path = quality.record_failed_audio(
+            attempts[0][1],
+            sample_rate,
+            sentence,
+            reason=",".join(attempts[0][2].issues),
+            metadata={**metadata, "attempt": 1},
+        )
+        retry_path = quality.record_failed_audio(
+            last_piece,
+            sample_rate,
+            sentence,
+            reason=",".join(last_report.issues),
+            metadata={**metadata, "attempt": len(attempts)},
+        )
+        raw_error = f"；原始音频: {first_path} / {retry_path}"
+    except Exception as exc:  # noqa: BLE001
+        raw_error = f"；原始音频留存失败: {exc}"
+    raise quality.QualityError(
+        f"合成质检失败（{','.join(last_report.issues)}）: {sentence[:40]!r}"
+        + raw_error,
+        last_report,
+        text=sentence,
+        failed_path=str(retry_path) if retry_path is not None else "",
+    )
+
+
 def _synth_pieces(
     sentences: list[str],
     engine: TTSEngine,
@@ -227,6 +366,7 @@ def _synth_pieces(
     stats: dict[str, int] | None = None,
     voices: list[VoiceAsset] | None = None,
     progress: Callable[[int, int], None] | None = None,
+    background: bool = False,
 ) -> list[np.ndarray]:
     """按批合成，返回与 sentences 同序的音频片段。
 
@@ -254,6 +394,11 @@ def _synth_pieces(
     # 先按长度排序，再按批大小切：长句自然聚到末尾的小尾批，短句仍能吃满批。
     # 实测跨 200 句的大池子排序 + 批 32，比逐块 10 句快约 2 倍。
     for start in range(0, len(order), batch_size):
+        if background:
+            # 后台整书任务每批开始前检查交互式请求：先让逐句朗读拿到引擎，
+            # 再继续吃满 GPU 的批合成（当前正在跑的批不打断）。
+            while interactive_pending():
+                time.sleep(0.02)
         slot = order[start : start + batch_size]
         group = [sentences[i] for i in slot]
         group_jobs = [(sentences[i], job_voices[i]) for i in slot]
@@ -283,99 +428,17 @@ def _synth_pieces(
         calls += 1
         batch_sizes.append(len(group))
         for i, piece in zip(slot, group_pieces):
-            piece = np.asarray(piece, dtype=np.float32)
             t_qc = time.perf_counter()
-            report = quality.check_audio(piece, sample_rate, sentences[i])
-            if not report.ok:
-                attempts: list[tuple[SamplingParams, np.ndarray, quality.QualityReport]] = [
-                    (params, piece, report)
-                ]
-                # 1) 先用完全相同的一组采样参数（含 seed）重试一次，确认失败可复现。
-                retries += 1
-                retry = engine.synthesize(
-                    sentences[i],
-                    job_voices[i],
-                    speed=speed,
-                    sample_rate=sample_rate,
-                    sampling=params,
-                )
-                retry = np.asarray(retry, dtype=np.float32)
-                retry_report = quality.check_audio(retry, sample_rate, sentences[i])
-                attempts.append((params, retry, retry_report))
-                if retry_report.ok:
-                    piece = retry
-                    report = retry_report
-                else:
-                    # 2) 固定 seed 时同参重试是确定性的，坏输出每次完全一样（例如
-                    #    "□ 凤歌" + 克隆音色 seed 42 只出 0.08 s 音频）。按 seed+1…
-                    #    +N 再兜底重试几次，换一条采样轨迹往往就能正常生成。
-                    fallback: tuple[np.ndarray, quality.QualityReport] | None = None
-                    for shift in range(1, quality.seed_retries() + 1):
-                        alt_params = (
-                            params
-                            if params.seed is None
-                            else replace(params, seed=int(params.seed) + shift)
-                        )
-                        retries += 1
-                        alt = engine.synthesize(
-                            sentences[i],
-                            job_voices[i],
-                            speed=speed,
-                            sample_rate=sample_rate,
-                            sampling=alt_params,
-                        )
-                        alt = np.asarray(alt, dtype=np.float32)
-                        alt_report = quality.check_audio(alt, sample_rate, sentences[i])
-                        attempts.append((alt_params, alt, alt_report))
-                        if alt_report.ok:
-                            fallback = (alt, alt_report)
-                            logger.warning(
-                                "质检失败，换 seed=%s 兜底成功: %r",
-                                alt_params.seed,
-                                sentences[i][:40],
-                            )
-                            break
-                    if fallback is not None:
-                        piece, report = fallback
-                    else:
-                        _last_params, last_piece, last_report = attempts[-1]
-                        metadata = {
-                            "voice_id": job_voices[i].voice_id,
-                            "engine": engine.name,
-                            "sampling": params.canonical(),
-                            "attempts": [attempt[2].to_dict() for attempt in attempts],
-                            "attempt_seeds": [attempt[0].seed for attempt in attempts],
-                            "speed": speed,
-                            "sample_rate": sample_rate,
-                        }
-                        # 首次与最后一次原始输出都保留，方便判断是参数问题还是模型/后端问题
-                        raw_error = ""
-                        retry_path = None
-                        try:
-                            first_path = quality.record_failed_audio(
-                                attempts[0][1],
-                                sample_rate,
-                                sentences[i],
-                                reason=",".join(attempts[0][2].issues),
-                                metadata={**metadata, "attempt": 1},
-                            )
-                            retry_path = quality.record_failed_audio(
-                                last_piece,
-                                sample_rate,
-                                sentences[i],
-                                reason=",".join(last_report.issues),
-                                metadata={**metadata, "attempt": len(attempts)},
-                            )
-                            raw_error = f"；原始音频: {first_path} / {retry_path}"
-                        except Exception as exc:  # noqa: BLE001
-                            raw_error = f"；原始音频留存失败: {exc}"
-                        raise quality.QualityError(
-                            f"合成质检失败（{','.join(last_report.issues)}）: {sentences[i][:40]!r}"
-                            + raw_error,
-                            last_report,
-                            text=sentences[i],
-                            failed_path=str(retry_path) if retry_path is not None else "",
-                        )
+            piece, used_retries = _qc_piece(
+                piece,
+                sentences[i],
+                job_voices[i],
+                engine,
+                speed,
+                sample_rate,
+                params,
+            )
+            retries += used_retries
             quality_ms += (time.perf_counter() - t_qc) * 1000
             pieces_by_index[i] = piece
         done_units = min(start + len(slot), len(order))
@@ -875,6 +938,7 @@ def synthesize_groups(
         sampling=params,
         voices=part_voices,
         progress=progress,
+        background=True,
     )
     engine_ms = int(round((time.perf_counter() - t_engine) * 1000))
 
@@ -946,3 +1010,387 @@ def synthesize_groups(
             )
         )
     return results
+
+
+def synthesize_groups_streaming(
+    groups: list[list[str]],
+    voice: VoiceAsset,
+    *,
+    speed: float = 1.0,
+    engine_name: str | None = None,
+    sample_rate: int = 24000,
+    sampling: SamplingParams | dict | None = None,
+    auto_markup: bool = True,
+    progress: Callable[[int, int], None] | None = None,
+    on_group: Callable[[int, SynthResult], None] | None = None,
+    on_stats: Callable[[int, int, int, int], None] | None = None,
+    on_batches: Callable[[int, int], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    partial_dir: str | Path | None = None,
+    group_keys: list[tuple[int, int]] | None = None,
+) -> dict:
+    """任务级按长度排序的流式合成：块完成一个就回调一个。
+
+    和 `synthesize_groups` 的区别是：排序/切批范围是传进来的整个 `groups`
+    （调用方按字符窗口把任务切成若干大窗口），而不是几十句的小句池；并且
+    每凑齐一个块就立即 `on_group(g, result)`，不必等窗口全部合成完，已完成的
+    块音频可以马上被写盘线程编码落盘，内存只保留“还没凑齐的块”的片段音频。
+
+    `should_stop()` 在每批开始前检查；被停止时返回 `stopped=True`，已经
+    回调过的块保留，尚未凑齐的块丢弃。
+    """
+    if not groups:
+        return {"stopped": False, "parts": 0, "groups": 0}
+    started = time.perf_counter()
+    prepared_groups = [_prepared_sentences(group) for group in groups]
+    flat_meta = [
+        (group_index, original_index, text)
+        for group_index, prepared in enumerate(prepared_groups)
+        for original_index, text in prepared
+    ]
+    flat = [text for _group_index, _original_index, text in flat_meta]
+    if not flat:
+        raise ValueError("文本为空")
+    if auto_markup:
+        marked_flat, _analyses = markup.annotate_sentences(flat, auto=True)
+    else:
+        marked_flat = flat
+
+    group_units: list[list[tuple[int, SpeechUnit]]] = [[] for _ in groups]
+    flat_units: list[SpeechUnit] = []
+    for (group_index, original_index, _text), marked_text in zip(flat_meta, marked_flat):
+        unit = _unit_from_marked_sentence(marked_text)
+        if unit is None:
+            continue
+        group_units[group_index].append((original_index, unit))
+        flat_units.append(unit)
+    if not flat_units:
+        raise ValueError("文本为空")
+
+    params = SamplingParams.coerce(sampling, base=SamplingParams.defaults())
+    pause_cfg = pause_service.current()
+    engine = _engine_for(voice, engine_name)
+    frontend_ms = int(round((time.perf_counter() - started) * 1000))
+    total_chars = sum(len(unit.text) for unit in flat_units) or 1
+    persistent = (
+        partial_dir is not None
+        and group_keys is not None
+        and len(group_keys) == len(groups)
+    )
+    partial_root = Path(partial_dir) if persistent else None
+    config_key = ""
+    config_sig: dict[str, Any] = {}
+    group_hashes: list[str] = []
+    if persistent:
+        # 中间片段只在同一套语音/采样/自动标注规则下复用；任何一项变化就重来。
+        config_sig = {
+            "v": 1,
+            "engine": engine.name,
+            "engine_version": str(getattr(engine, "version", "")),
+            "voice_id": voice.voice_id,
+            "voice_content_hash": str(voice.content_hash or ""),
+            "ref_text": str(voice.ref_text or ""),
+            "design": voice.design or {},
+            "attributes": voice.attributes.to_dict(),
+            "speed": round(float(speed), 4),
+            "sample_rate": int(sample_rate),
+            "sampling": params.canonical(),
+            "auto_markup": bool(auto_markup),
+            "markup_version": markup.MARKUP_VERSION,
+            "pipeline_version": CACHE_PIPELINE_VERSION,
+        }
+        config_key = hashlib.sha256(
+            json.dumps(
+                config_sig, ensure_ascii=False, sort_keys=True, default=str
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+        group_hashes = [
+            hashlib.sha1("\n".join(group).encode("utf-8")).hexdigest()[:16]
+            for group in groups
+        ]
+
+    # 把每个块拆成引擎最小合成片段，记录 片段 -> 块 的归属和块内顺序。
+    part_texts: list[str] = []
+    part_voices: list[VoiceAsset] = []
+    part_groups: list[int] = []
+    part_idents: list[tuple[int, int]] = []
+    part_units: list[int] = []
+    unit_remaining: list[int] = []
+    unit_chars: list[int] = []
+    group_part_ids: list[list[int]] = [[] for _ in groups]
+    styled_voices: dict[str | None, VoiceAsset] = {None: voice}
+    for group_index, units in enumerate(group_units):
+        for orig_i, unit in units:
+            unit_id = len(unit_remaining)
+            unit_remaining.append(len(unit.parts))
+            raw_sentence = (
+                groups[group_index][orig_i]
+                if 0 <= orig_i < len(groups[group_index])
+                else unit.text
+            )
+            unit_chars.append(len(raw_sentence))
+            for part_i, part in enumerate(unit.parts):
+                styled = styled_voices.get(part.emotion)
+                if styled is None:
+                    styled = _voice_with_emotion(voice, part.emotion)
+                    styled_voices[part.emotion] = styled
+                part_index = len(part_texts)
+                part_texts.append(part.text)
+                part_voices.append(styled)
+                part_groups.append(group_index)
+                part_idents.append((orig_i, part_i))
+                part_units.append(unit_id)
+                group_part_ids[group_index].append(part_index)
+
+    total_parts = len(part_texts)
+    # 片段音频不留在内存：每批合成完立刻写进该块自己的中间文件（int16 PCM，
+    # 2 字节/采样）。持久化模式下文件落在 variant/partial/，任务停止后保留，
+    # 下次只补缺失片段；块最终落盘成功后由写盘线程删除。
+    part_meta: list[tuple[int, int] | None] = [None] * total_parts
+    part_ready: list[bool] = [False] * total_parts
+    chunk_files: dict[int, Any] = {}
+    group_remaining = [len(ids) for ids in group_part_ids]
+    group_engine_ms = [0.0] * len(groups)
+    group_chars = [sum(len(unit.text) for _, unit in units) for units in group_units]
+    done_sentences = 0
+    done_chars = 0
+    window_synth_ms = 0.0
+    window_audio_ms = 0.0
+
+    def _emit_group(group_index: int) -> None:
+        t_assemble = time.perf_counter()
+        units = group_units[group_index]
+        handle = chunk_files.pop(group_index, None)
+        chunks: list[np.ndarray] = []
+        infos: list[SegmentInfo] = []
+        cursor_ms = 0
+        for orig_i, unit in units:
+            unit_pieces: list[np.ndarray] = []
+            for part_i, _part in enumerate(unit.parts):
+                if part_i:
+                    unit_pieces.append(audio.silence(MARKUP_PART_PAUSE_MS / 1000.0, sample_rate))
+                part_id = group_part_ids[group_index].pop(0)
+                meta = part_meta[part_id]
+                part_meta[part_id] = None
+                if meta is not None and handle is not None:
+                    offset, n_samples = meta
+                    handle.seek(offset)
+                    raw = handle.read(int(n_samples) * 2)
+                    piece_audio = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32767.0
+                else:
+                    piece_audio = np.zeros(0, dtype=np.float32)
+                unit_pieces.append(piece_audio)
+            piece = np.asarray(audio.concat(unit_pieces), dtype=np.float32)
+            text = unit.text
+            dur_ms = int(round(len(piece) / sample_rate * 1000))
+            pause = segment.pause_after_ms(text, pause_cfg)
+            infos.append(
+                SegmentInfo(
+                    text=text,
+                    start_ms=cursor_ms,
+                    duration_ms=dur_ms,
+                    pause_after_ms=pause,
+                    index=orig_i,
+                )
+            )
+            chunks.append(piece)
+            cursor_ms += dur_ms
+        data = (
+            audio.normalize_peak(audio.concat(chunks), target_dbfs=-3.0)
+            if chunks
+            else np.zeros(0, dtype=np.float32)
+        )
+        assemble_ms = int(round((time.perf_counter() - t_assemble) * 1000))
+        engine_share = int(round(group_engine_ms[group_index]))
+        frontend_share = int(round(frontend_ms * group_chars[group_index] / total_chars))
+        elapsed = frontend_share + engine_share + assemble_ms
+        result = SynthResult(
+            audio=data,
+            sample_rate=sample_rate,
+            cache_key="",
+            cached=False,
+            engine=engine.name,
+            elapsed_ms=elapsed,
+            segments=infos,
+            timing={
+                "frontend_ms": frontend_share,
+                "engine_ms": engine_share,
+                "assemble_ms": assemble_ms,
+                "total_ms": elapsed,
+            },
+            sampling=params.canonical(),
+            sentence_md5="",
+        )
+        if on_group is not None:
+            on_group(group_index, result)
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    # 续跑：校验 hash/配置后复用上一次任务写到中间文件的片段，跳过已合成部分。
+    cached_parts = 0
+    if persistent and partial_root is not None and group_keys is not None:
+        for group_index, part_ids in enumerate(group_part_ids):
+            chapter, chunk = group_keys[group_index]
+            path = partials.part_path(partial_root, chapter, chunk)
+            if not path.exists():
+                continue
+            handle, available = partials.open_for_resume(
+                path, group_hashes[group_index], config_key, config_sig
+            )
+            chunk_files[group_index] = handle
+            for part_id in part_ids:
+                meta = available.get(part_idents[part_id])
+                if meta is None:
+                    continue
+                part_meta[part_id] = meta
+                part_ready[part_id] = True
+                cached_parts += 1
+                group_remaining[group_index] -= 1
+                unit_id = part_units[part_id]
+                unit_remaining[unit_id] -= 1
+                if unit_remaining[unit_id] <= 0:
+                    done_sentences += 1
+                    done_chars += unit_chars[unit_id]
+
+    # 排序/分批始终按本任务的全部片段进行，这样“合成块”就是按长度排序后的
+    # 第 1 批(32 条)、第 2 批……；复用的中间片段仍占它原来的序号，不改变分批。
+    order = sorted(range(total_parts), key=lambda i: len(part_texts[i]))
+
+    # 空块（没有可合成片段）和复用后已经齐全的块直接产出，避免永远等不到。
+    for group_index, remaining in enumerate(group_remaining):
+        if remaining == 0:
+            _emit_group(group_index)
+    if on_stats is not None and cached_parts > 0:
+        try:
+            on_stats(done_sentences, done_chars, 0, 0)
+        except Exception:  # noqa: BLE001
+            logger.debug("synth stats callback failed", exc_info=True)
+
+    batch_size = max(1, settings.batch_size)
+    total_batches = (
+        (total_parts + batch_size - 1) // batch_size if total_parts else 0
+    )
+    stopped = False
+    done_parts = 0
+    done_batches = 0
+
+    def _report_batches() -> None:
+        if on_batches is None:
+            return
+        try:
+            on_batches(done_batches, total_batches)
+        except Exception:  # noqa: BLE001
+            logger.debug("synth batch callback failed", exc_info=True)
+
+    _report_batches()
+    for start in range(0, len(order), batch_size):
+        if should_stop is not None and should_stop():
+            stopped = True
+            break
+        slot = order[start : start + batch_size]
+        missing = [i for i in slot if not part_ready[i]]
+        if missing:
+            while interactive_pending():
+                time.sleep(0.02)
+            group_jobs = [(part_texts[i], part_voices[i]) for i in missing]
+            t0 = time.perf_counter()
+            try:
+                batch_pieces = engine.synthesize_batch(
+                    group_jobs,
+                    speed=speed,
+                    sample_rate=sample_rate,
+                    sampling=params,
+                )
+            except MemoryError:
+                raise
+            except Exception:
+                batch_pieces = [
+                    engine.synthesize(
+                        text,
+                        part_voice,
+                        speed=speed,
+                        sample_rate=sample_rate,
+                        sampling=params,
+                    )
+                    for text, part_voice in group_jobs
+                ]
+            batch_engine_ms = (time.perf_counter() - t0) * 1000
+            checked: list[np.ndarray] = []
+            for i, piece in zip(missing, batch_pieces):
+                checked_piece, _retries = _qc_piece(
+                    piece,
+                    part_texts[i],
+                    part_voices[i],
+                    engine,
+                    speed,
+                    sample_rate,
+                    params,
+                )
+                checked.append(checked_piece)
+            durations_ms = [
+                len(piece) / max(1, sample_rate) * 1000 for piece in checked
+            ]
+            total_batch_audio_ms = sum(durations_ms) or 1.0
+            window_synth_ms += batch_engine_ms
+            window_audio_ms += sum(durations_ms)
+            for i, piece, dur_ms in zip(missing, checked, durations_ms):
+                group_index = part_groups[i]
+                group_engine_ms[group_index] += (
+                    batch_engine_ms * dur_ms / total_batch_audio_ms
+                )
+                handle = chunk_files.get(group_index)
+                if handle is None:
+                    if persistent and partial_root is not None and group_keys is not None:
+                        chapter, chunk = group_keys[group_index]
+                        handle, _existing = partials.open_for_resume(
+                            partials.part_path(partial_root, chapter, chunk),
+                            group_hashes[group_index],
+                            config_key,
+                            config_sig,
+                        )
+                    else:
+                        handle = tempfile.TemporaryFile(
+                            mode="w+b", buffering=0, dir=str(paths.tmp_dir())
+                        )
+                    chunk_files[group_index] = handle
+                sentence_index, part_index = part_idents[i]
+                part_meta[i] = partials.append_part(
+                    handle, sentence_index, part_index, piece
+                )
+                part_ready[i] = True
+                unit_id = part_units[i]
+                unit_remaining[unit_id] -= 1
+                if unit_remaining[unit_id] <= 0:
+                    done_sentences += 1
+                    done_chars += unit_chars[unit_id]
+                group_remaining[group_index] -= 1
+                if group_remaining[group_index] <= 0:
+                    _emit_group(group_index)
+            if on_stats is not None:
+                try:
+                    on_stats(
+                        done_sentences,
+                        done_chars,
+                        int(round(window_synth_ms)),
+                        int(round(window_audio_ms)),
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug("synth stats callback failed", exc_info=True)
+        done_parts = min(start + len(slot), total_parts)
+        done_batches += 1
+        _report_batches()
+        if progress is not None:
+            try:
+                progress(done_parts, total_parts)
+            except Exception:  # noqa: BLE001
+                logger.debug("synth progress callback failed", exc_info=True)
+    for handle in chunk_files.values():
+        try:
+            handle.close()
+        except OSError:
+            pass
+    chunk_files.clear()
+    return {"stopped": stopped, "parts": done_parts, "groups": len(groups)}

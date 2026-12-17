@@ -166,6 +166,10 @@
       <span class="summary" id="selectionSummary">勾选 AI 音色和章节后，可以删除对应语料。</span>
       <button type="button" class="danger" id="deleteDetailBtn" disabled>删除所选语料</button>
     </div>
+    <div class="action-bar" id="partialBar">
+      <span class="summary" id="partialInfo">中间生成数据：读取中…</span>
+      <button type="button" class="danger" id="deletePartialBtn" disabled>删除中间生成数据</button>
+    </div>
   </section>
 </div>
 <div class="toast" id="toast" hidden></div>
@@ -336,7 +340,9 @@
     $('#voiceCount').textContent = '';
     $('#chapterCount').textContent = '';
     $('#selectionSummary').textContent = '';
+    $('#partialInfo').textContent = '';
     $('#deleteDetailBtn').disabled = true;
+    $('#deletePartialBtn').disabled = true;
     ['#allVoices', '#allChapters'].forEach(selector => {
       const el = $(selector);
       el.checked = false;
@@ -363,6 +369,13 @@
     } else {
       notice.hidden = true;
     }
+    const partialFiles = Number(d.partial_files || 0);
+    const partialBytes = Number(d.partial_bytes || 0);
+    $('#partialInfo').textContent = partialFiles > 0
+      ? '本地中间生成数据（未最终落盘）：' + fmtInt(partialFiles) + ' 个文件，共 ' +
+        fmtBytes(partialBytes) + (d.generating ? '；本书正在生成，先停止任务后再删除' : '')
+      : '本地中间生成数据（未最终落盘）：无';
+    $('#deletePartialBtn').disabled = S.deleting || d.generating || partialFiles <= 0;
     renderVoices();
     renderChapters();
     updateSelection();
@@ -647,7 +660,9 @@
     $('#voiceCount').textContent = '';
     $('#chapterCount').textContent = '';
     $('#selectionSummary').textContent = '读取中…';
+    $('#partialInfo').textContent = '中间生成数据：读取中…';
     $('#deleteDetailBtn').disabled = true;
+    $('#deletePartialBtn').disabled = true;
     ['#allVoices', '#allChapters'].forEach(selector => {
       const el = $(selector);
       el.checked = false;
@@ -823,6 +838,40 @@
     }
   }
 
+  async function deleteBookPartials() {
+    const d = S.detail;
+    if (!d || S.deleting) return;
+    if (d.generating) {
+      toast('这本书正在生成朗读语料，先停止任务再删除中间生成数据', true);
+      return;
+    }
+    const files = Number(d.partial_files || 0);
+    const bytes = Number(d.partial_bytes || 0);
+    if (files <= 0) {
+      toast('这本书没有可删除的中间生成数据');
+      return;
+    }
+    const message = '确定删除《' + (d.name || d.book_id) + '》的全部中间生成数据？\n\n' +
+      '将删除 ' + fmtInt(files) + ' 个未最终落盘的中间文件（' + fmtBytes(bytes) + '）。\n' +
+      '只删除本地中间文件，不影响已生成的最终语料；删除后这些块下次合成需要重新生成。';
+    if (!confirm(message)) return;
+    S.deleting = true;
+    stopPreview();
+    renderDetail();
+    updateBookHeader();
+    try {
+      const res = await api('/api/v1/reader/books/' + encodeURIComponent(d.book_id) +
+        '/corpus/partials/delete', { method: 'POST' });
+      toast('已删除 ' + fmtInt(res.deleted_files) + ' 个中间文件，释放 ' +
+        fmtBytes(res.freed_bytes));
+    } catch (err) {
+      toast('删除中间生成数据失败：' + err.message, true);
+    } finally {
+      S.deleting = false;
+      await loadOverview();
+    }
+  }
+
   /* ---------------- 事件 ---------------- */
 
   $('#allBooks').addEventListener('change', e => {
@@ -852,6 +901,7 @@
 
   $('#deleteBooksBtn').addEventListener('click', deleteSelectedBooks);
   $('#deleteDetailBtn').addEventListener('click', deleteSelectedCorpus);
+  $('#deletePartialBtn').addEventListener('click', deleteBookPartials);
   $('#refreshBtn').addEventListener('click', () => { if (!S.deleting) loadOverview(); });
 
   $('#allVoices').addEventListener('change', e => {

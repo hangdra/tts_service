@@ -757,6 +757,10 @@ def record_manifest(manifest: dict[str, Any], *, source: str = "real") -> dict[s
             elapsed = int(manifest.get("elapsed_ms") or manifest.get("synth_ms") or 0)
             if elapsed < 0:
                 elapsed = 0
+        synth_ms = int(manifest.get("synth_ms") or 0) or elapsed
+        encode_ms = int(manifest.get("encode_ms") or 0)
+        if encode_ms <= 0 and elapsed > synth_ms:
+            encode_ms = elapsed - synth_ms
         sentences = _sentences_from_manifest(manifest)
         with _LOCK:
             store = _load_store()
@@ -777,11 +781,14 @@ def record_manifest(manifest: dict[str, Any], *, source: str = "real") -> dict[s
             if source == "real" and elapsed > 0:
                 synth_stats.record(
                     elapsed_ms=elapsed,
+                    synth_ms=synth_ms,
+                    encode_ms=encode_ms,
                     audio_ms=audio_ms,
                     voice_id=voice_id,
                     engine=engine,
                     speed=speed,
                     chars=chars,
+                    standalone=bool(manifest.get("standalone")),
                 )
             return entry
     except Exception:  # noqa: BLE001  预估写入失败绝不能影响真实合成

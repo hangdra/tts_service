@@ -58,6 +58,8 @@ JUNK_DIRS = {
     ".venv",
     "venv",
 }
+# 测试书籍目录不随发布包分发（即使 --tests 带上 pytest 也不带它们）
+EXCLUDED_DIRS = {"tests/outside"}
 # 文件级垃圾
 JUNK_FILES = {".DS_Store", "Thumbs.db", "desktop.ini", "ehthumbs.db"}
 JUNK_SUFFIXES = {".pyc", ".pyo", ".log", ".swp", ".tmp"}
@@ -73,9 +75,8 @@ ROOT_FILES = [
     ".env.example",
 ]
 
-# 默认必带的小目录
-# tests/outside 放示例小说（书架/朗读接口示例），默认带上（--no-tests 只去掉 pytest）。
-ALWAYS_DIRS = ["src", "web", "scripts", "assets", "tests/outside"]
+# 默认必带的小目录（测试小说不随发布包分发，由 --tests 显式带上整个 tests）。
+ALWAYS_DIRS = ["src", "web", "scripts", "assets"]
 # 可关掉的小目录（--no-xxx）
 TOGGLE_DIRS = {
     "tests": "tests",
@@ -139,7 +140,11 @@ def _walk_tree(rel_dir: str, *, allow_large: bool) -> list[Entry]:
         return out
     for dirpath, dirnames, filenames in os.walk(base):
         dirnames[:] = sorted(
-            d for d in dirnames if d not in JUNK_DIRS and not d.endswith(".readaloud")
+            d
+            for d in dirnames
+            if d not in JUNK_DIRS
+            and not d.endswith(".readaloud")
+            and (Path(dirpath) / d).relative_to(ROOT).as_posix() not in EXCLUDED_DIRS
         )
         for name in sorted(filenames):
             if _is_junk_file(name):
@@ -199,9 +204,6 @@ def build_entry_list(args: argparse.Namespace) -> tuple[list[Entry], list[str], 
             entries.extend(_walk_tree(rel, allow_large=args.allow_large))
         elif (ROOT / rel).exists():
             size = _tree_size(rel)
-            # tests/outside 始终在包里（示例小说），别把它算成"省下来的体积"
-            if rel == "tests":
-                size -= _tree_size("tests/outside")
             excluded.append((rel, size))
 
     for flag, rel in OPT_IN_DIRS.items():
@@ -247,7 +249,7 @@ MAC_README = """# 听书工坊 · Mac 便携包（{top}）
 - `scripts/` —— `env.sh` `setup_mac.sh` `fast_mac.sh` 等入口
 - `assets/` —— 预置音色池、录音引导文本
 - `data/voices/` —— 16 个已保存音色（含参考音频，直接可试听/克隆）
-- `tests/` —— pytest + `tests/outside/` 示例小说（可拿它试整书朗读）
+- `tests/` —— pytest 测试集（测试数据写 `.tmp`，不碰 C 盘）
 - `docs/` —— 接口文档、耗时实测
 
 Mac 上**没有**的：模型（MLX 版首次使用时自动下到 `.cache/hf`）、`.venv`、`data/cache`、`data/readaloud`。
@@ -465,7 +467,7 @@ def build_manifest(entries: list[Entry], empty_dirs: list[str], excluded: list[t
         "data/readaloud": "已预生成的整书音频，Mac 上会重新生成",
         "data/voices": "音色库（加 --voices 可带上）",
         "data/dict": "自定义词典（本机为空）",
-        "tests": "测试与示例小说（加 --tests 可带上）",
+        "tests": "测试（加 --tests 可带上）",
         "docs": "文档（加 --docs 可带上）",
         "docker": "容器编排（Mac 容器内只能 CPU，本项目不推荐）",
     }

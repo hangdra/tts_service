@@ -66,7 +66,7 @@ cd F:\code\ebook-library
 | 场景 | 组合 | 实测 |
 |---|---|---|
 | 交互朗读（首音优先） | 前端分组 2 → 3 → 6 句，预取 2 组 | 首音 2.0 s，端到端 RTF 0.12 |
-| 后台预生成 / 长文 | 服务端批 32 + 跨块合并（默认约 200 句一池）+ CUDA Graph | 实测语料块 1243 s 音频 / 53 s 合成，RTF 0.043（约 23 倍实时） |
+| 后台预生成 / 长文 | 服务端批 32 + 任务级全局按句长排序（默认整任务；片段音频临时落盘，不占内存）+ CUDA Graph | 实测语料块 1243 s 音频 / 53 s 合成，RTF 0.043（约 23 倍实时） |
 | 单句 | 批 1 | 5.9 s 音频 / 1.55 s，RTF 0.27 |
 | 同一句第二次 | 内容寻址缓存 | 7 ms（`x-tts-cache: HIT`） |
 
@@ -149,7 +149,11 @@ python -m novel_tts models download --engine all --proxy http://127.0.0.1:1080
 - 批与图：`NOVEL_TTS_BATCH_SIZE`（未设置时按显存自动选档：16 GB → 32、10–14 GB → 16、8–10 GB → 8、其余 6；显式设置范围 1–32）、`NOVEL_TTS_GPU_GRAPH=0` 关闭 CUDA Graph、
   `NOVEL_TTS_GRAPH_MAX_FRAMES`（按显存自动）、`NOVEL_TTS_GRAPH_MAX_GRAPHS`、`NOVEL_TTS_GRAPH_MAX_BYTES`。
 - 模型懒加载：`NOVEL_TTS_PRELOAD=auto|custom|base|both|none`（默认 auto：启动只预热 CustomVoice；克隆音色用到时才加载 Base）。
-- 预生成合并：`NOVEL_TTS_READER_GROUP_SENTENCES`（默认 auto ≈ `batch_size × 6`；跨块排序合成后按原块切回）。
+- 预生成默认**整任务**按句长全局排序：片段合成完立即写入该块的中间 PCM 文件（int16，不占内存），块凑齐后读回组装并交给写盘线程编码，最终块落盘成功后才删除该中间文件；任务内所有章节一起按长度排序。`NOVEL_TTS_READER_WINDOW_CHARS`（默认 0=整任务；正数才按字符切窗）可用于限制临界磁盘占用。旧的 `NOVEL_TTS_READER_GROUP_SENTENCES`（默认 `batch_size × 6`）只在 `NOVEL_TTS_READER_USE_CACHE=1` 的逐块缓存路径下生效。
+- 中途停止可续跑：中间片段落在 `voices/<variant>/partial/*.part`，停止/服务重启后保留；下次同音色同参数启动会按块文本 hash + 合成配置校验后只补缺失片段，块最终落盘成功后删除对应 `.part`。
+- 续跑参数自动沿用：`.part` 文件头保存了产生它的合成配置；下次同一个音色/语速（variant 目录）且本次待生成块有中间文件时，会自动沿用历史 `engine`、`sampling`、`auto_markup`、`sample_rate`（显式传入 `engine` 时以调用方为准），只复用块文本 hash 与合成配置都匹配的片段。输出格式/码率、句末停顿等不影响中间音频的参数不参与复用校验，可按本次选择重新编码。
+- 语料管理页（`/corpus`）选中电子书后，详情下方会显示本书所有音色版本未最终落盘的中间文件数量 / 大小；点「删除中间生成数据」确认后会清空这些 `.part` 文件，不影响最终语料，正在生成的书需先停止任务。
+- 批量页「合成块」统计的是按句长全局排序后的**合成批**（每批最多 `batch_size` 个片段），不是原来按连续 10 句落的输出块；整个任务按全部片段排序后固定分批，复用的中间片段仍占原批次位置，因此续跑不会改变分批。
 - 显存：`NOVEL_TTS_CODEC_MAX_FRAMES`（默认 320 帧 ≈ 26 s）、`NOVEL_TTS_EMPTY_CACHE=0`。
 - 预生成存储：`NOVEL_TTS_READER_FORMAT`、`NOVEL_TTS_READER_BITRATE`、
   `NOVEL_TTS_READER_CHUNK_SENTENCES`（默认 10）、`NOVEL_TTS_READER_USE_CACHE`。
@@ -187,7 +191,6 @@ docs/                  接口文档、评测报告
 scripts/               env / start / setup / fast / pack_for_mac / docker_*
 src/novel_tts/         api · assets · cli · engines · frontend · platform · services · studio
 web/                   原生 HTML/CSS/JS（朗读台、音色工坊、批量合成、语料管理，无需构建）
-tests/outside/         示例小说（朗读数据生成在小说旁边的 .readaloud/）
 tests/                 pytest（数据写 .tmp，不碰 C 盘）
 docker/                Dockerfile + entrypoint.sh（见 docs/docker.md）
 docker-compose.yml     容器编排（+ .gpu.yml / .models-mount.yml 覆盖）
@@ -226,7 +229,7 @@ python -m novel_tts service install|status|uninstall   # 默认不注册；会�
 | PUT | `/api/v1/reader/books/{book_id}` | 登记书与章节句子（分批、幂等） |
 | POST | `/api/v1/reader/import?filename=...` | 服务端批量合成页：上传 TXT，解析章节并登记成书；与已收录书签名一致时复用原书 |
 | GET | `/api/v1/reader/books/{book_id}/status` | 书/章/块进度 + 任务状态 |
-| GET | `/api/v1/reader/synth-stats?limit=5` | 最近 5 条真实合成：耗时总和 ÷ 播放时长总和（RTF） |
+| GET | `/api/v1/reader/synth-stats?limit=5` | 最近 5 条稳态真实合成：纯合成耗时总和 ÷ 播放时长总和（RTF；不含编码与一次性加载/预热） |
 | GET | `/api/v1/reader/books/{book_id}/estimate` | 本章 / 整书剩余部分的预估耗时与语料体积 |
 | POST | `/api/v1/reader/books/{book_id}/job` · `/job/stop` | 开始/继续生成、停止 |
 | GET | `/api/v1/reader/jobs/active` | 当前正在运行的合成任务（页面刷新后接上进度并允许停止） |
@@ -242,8 +245,8 @@ python -m novel_tts service install|status|uninstall   # 默认不注册；会�
 > 服务端批量合成页：<http://127.0.0.1:8787/batch>。支持上传 TXT 或选择已收录电子书、选择音色 /
 > 语料类型 / 章节（默认全选）、直接在本服务合成；消费端可按书籍 / 章节 md5
 > 发现并下载。音色与语料类型默认选中最近一次合成任务使用的选项；页面刷新会自动接上
-> 正在运行的任务。该页不统计消费端"已下载块"；顶部按最近 5 条真实合成记录显示
-> 实时率 RTF（合成朗读花费时间 ÷ 语料可播放时长）。
+> 正在运行的任务。该页不统计消费端"已下载块"；顶部按最近 5 条稳态真实合成记录显示
+> 实时率 RTF（纯合成耗时 ÷ 语料可播放时长；不含 Opus 编码与一次性加载/预热）。
 
 > 后台语料管理页：<http://127.0.0.1:8787/corpus>。按电子书 → 章节列表 × AI 音色
 > 查看已经生成的朗读语料；电子书、章节、AI 音色都支持「全选」与多选删除。
@@ -323,7 +326,7 @@ curl -s http://127.0.0.1:8787/v1/audio/speech \
 .\scripts\pack_mac.ps1 -Out D:\给Mac.zip -WithExports
 ```
 
-- 带：`src` `web` `scripts` `assets` `tests`（含示例小说）`docs`、依赖清单、`data/voices`。
+- 带：`src` `web` `scripts` `assets` `tests`（pytest 测试集）`docs`、依赖清单、`data/voices`。
 - 不带：`.venv`、`data/models`、`data/cache`、`data/readaloud`、`.cache`、`.tmp`、`exports`、`PLAN.md`。
 - 包里的 `.sh` 已转 LF 并写入 755；自带 `MAC-README.md` 与 `PACK-INFO.txt`。
 
@@ -337,6 +340,6 @@ curl -s http://127.0.0.1:8787/v1/audio/speech \
 - 批量越大越省，但单次请求首音也越晚；交互朗读（ebook-library 前端）按 2→3→6 句分组。
 - 未安装 SoX 时 25 Hz tokenizer 不可用（12 Hz 主路径不受影响）。
 - VoiceDesign、IndexTTS 纠音、模型级流式未接入；Mac MLX 未在真机 M1 验证。
-- 预生成不是实时：CUDA Graph 下首块约 3~6 s，长篇全量生成是小时级。
+- 预生成是批量吞吐模式（整池落盘，不做首块优先）；需要边读边出的交互朗读由消费端逐句请求 `POST /api/v1/tts`，后台整书任务会让路。
 - 服务端同时只跑一个预生成任务；停止 / 清除要等当前合并批次合成完（约十几到几十秒）。
 - 录音需要安全上下文：`http://127.0.0.1` 可用；局域网 IP 必须 HTTPS（见 PLAN §5.3）。

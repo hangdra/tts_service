@@ -28,4 +28,5 @@ __pycache__/
 PLAN.md
 docs/
 tests/outside/*.readaloud/
+tests/outside/
 tests/__pycache__/
