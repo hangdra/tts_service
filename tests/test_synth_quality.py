@@ -183,6 +183,30 @@ def test_synthesize_groups_streaming_sorts_across_groups(monkeypatch) -> None:
     assert progress == [(2, 3), (3, 3)]
 
 
+def test_synthesize_groups_streaming_reports_unit_progress(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    engine = _BatchSpy()
+    monkeypatch.setattr(synth, "_engine_for", lambda voice, name: engine)
+    monkeypatch.setattr(synth, "settings", SimpleNamespace(batch_size=2))
+    groups = [["短句。", "很长很长的一句话。"], ["中等长度句子。"]]
+    units: list[tuple[int, int, int, int]] = []
+    batch_groups: list[list[int]] = []
+    outcome = synth.synthesize_groups_streaming(
+        groups,
+        _voice(),
+        on_units=units.extend,
+        on_batch_groups=batch_groups.append,
+    )
+    assert outcome["stopped"] is False
+    assert sorted(group for group, _chars, _audio, _synth in units) == [0, 0, 1]
+    assert sum(chars for _group, chars, _audio, _synth in units) == sum(
+        len(sentence) for group in groups for sentence in group
+    )
+    assert all(audio_ms > 0 and synth_ms >= 0 for _g, _c, audio_ms, synth_ms in units)
+    assert {group for batch in batch_groups for group in batch} == {0, 1}
+
+
 def test_synthesize_groups_streaming_stops_before_first_batch(monkeypatch) -> None:
     from types import SimpleNamespace
 
@@ -297,3 +321,97 @@ def test_quality_failure_retries_with_new_seed() -> None:
     # 首次批合成(42) → 同参重试(42) → 换 seed 兜底(43) 成功
     assert engine.seeds == [42, 42, 43]
     assert stats["quality_retries"] == 2
+
+
+def test_long_slow_speech_is_detected_but_short_and_long_pause_texts_are_not() -> None:
+    long_text = (
+        "龙入海呆了呆，暗道：“虽不知此人身份，但他有此将才，今日不死，势必后患无穷！”"
+        "奋力一挣，却起不得半分，不由得仰天大笑，笑声中满是凄凉之意，一声笑罢，"
+        "喃喃念道：“细雨初歇，落红飘零，龙入大海，三奇除名。”语声渐微，身子陡弛，溘然而逝。"
+    )
+    units = quality.spoken_units(long_text)
+    assert units >= 30
+    slow_audio = np.zeros(int(SR * 0.42 * units), dtype=np.float32)
+    normal_audio = np.zeros(int(SR * 0.3 * units), dtype=np.float32)
+    assert quality.is_slow_speech(slow_audio, SR, long_text)
+    assert not quality.is_slow_speech(normal_audio, SR, long_text)
+    # 短句（首尾静音占比高）和显式长停顿标点不参与“整体偏慢”检查。
+    short_text = "他走了。"
+    assert not quality.is_slow_speech(
+        np.zeros(int(SR * 0.6 * quality.spoken_units(short_text)), dtype=np.float32),
+        SR,
+        short_text,
+    )
+    assert not quality.is_slow_speech(slow_audio, SR, long_text + "……")
+    # 对白/旁白分段后，原本属于长句的 8~29 字短片段仍要能触发慢速重试。
+    quote_part = "细雨初歇，云收雾散，今生今世，再不相见。"
+    units = quality.spoken_units(quote_part)
+    assert 8 <= units < 30
+    assert quality.is_slow_speech(
+        np.zeros(int(SR * 0.5 * units), dtype=np.float32), SR, quote_part
+    )
+    assert not quality.is_slow_speech(
+        np.zeros(int(SR * 0.3 * units), dtype=np.float32), SR, quote_part
+    )
+
+
+class _FastAfterRetryEngine(TTSEngine):
+    name = "slow-then-fast"
+    version = "1"
+
+    def __init__(self) -> None:
+        self.seeds: list[int | None] = []
+
+    def synthesize(self, text, voice, speed=1.0, sample_rate=24000, sampling=None):
+        self.seeds.append(getattr(sampling, "seed", None))
+        return np.ones(int(sample_rate * 0.2), dtype=np.float32)
+
+
+def test_soft_slow_retry_tries_same_seed_then_next_seed(monkeypatch) -> None:
+    from novel_tts.services.sampling import SamplingParams
+
+    slow_audio = np.zeros(SR, dtype=np.float32)
+    fast_audio = np.ones(int(SR * 0.2), dtype=np.float32)
+
+    def fake_rate(data, sample_rate, text):
+        return 0.5 if float(np.asarray(data).reshape(-1)[0]) == 0.0 else 0.3
+
+    monkeypatch.setattr(quality, "speech_rate_sec_per_char", fake_rate)
+    monkeypatch.setattr(quality, "slow_sec_per_char", lambda: 0.4)
+    monkeypatch.setattr(quality, "slow_retries", lambda: 2)
+    monkeypatch.setattr(
+        quality,
+        "check_audio",
+        lambda data, sample_rate, text: quality.QualityReport(ok=True),
+    )
+    params = SamplingParams(seed=42)
+
+    engine = _FastAfterRetryEngine()
+    piece, retries = synth._soft_slow_retry(
+        slow_audio,
+        "长句" * 20,
+        _voice(),
+        engine,
+        1.0,
+        SR,
+        params,
+        retry_same_seed=True,
+    )
+    assert np.array_equal(piece, fast_audio)
+    assert retries == 1
+    assert engine.seeds == [42]
+
+    engine = _FastAfterRetryEngine()
+    piece, retries = synth._soft_slow_retry(
+        slow_audio,
+        "长句" * 20,
+        _voice(),
+        engine,
+        1.0,
+        SR,
+        params,
+        retry_same_seed=False,
+    )
+    assert np.array_equal(piece, fast_audio)
+    assert retries == 1
+    assert engine.seeds == [43]

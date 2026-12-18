@@ -20,6 +20,8 @@ Windows 11 为主力，macOS 同一份代码；所有文件都在项目目录内
   `[proud]` / `[gloomy]`）；「查看内联标记后文本」与「按标记文本朗读」使用同一份标记后文本，
   合成时标签不会被读出，而是转成引擎的 `instruct` 情绪指令。
   手动标签可以在双引号对白中途切换语气，例如 `“[calm] 我没事，[sad] 只是有点累。”`，后一个标签覆盖到右引号。
+  引擎是否启用内联标记按 `data/readaloud/inline-markup.json` 配置（`qwen3tts` / `mlx` 默认关闭，
+  `mock` 默认开启）；关闭时只剥离标签、不自动标注、不按标记切分，整句整体合成。
   完整规范见 [内联情绪标记规范.md](docs/内联情绪标记规范.md)，也可通过
   `GET /api/v1/tts/markup/spec` 查询或导出为 `.md`。
 - **音色工坊**：录制 30 s / 上传 / 随机 3 候选 → 试听 / 质检 / 保存 / 导入导出；
@@ -149,11 +151,12 @@ python -m novel_tts models download --engine all --proxy http://127.0.0.1:1080
 - 批与图：`NOVEL_TTS_BATCH_SIZE`（未设置时按显存自动选档：16 GB → 32、10–14 GB → 16、8–10 GB → 8、其余 6；显式设置范围 1–32）、`NOVEL_TTS_GPU_GRAPH=0` 关闭 CUDA Graph、
   `NOVEL_TTS_GRAPH_MAX_FRAMES`（按显存自动）、`NOVEL_TTS_GRAPH_MAX_GRAPHS`、`NOVEL_TTS_GRAPH_MAX_BYTES`。
 - 模型懒加载：`NOVEL_TTS_PRELOAD=auto|custom|base|both|none`（默认 auto：启动只预热 CustomVoice；克隆音色用到时才加载 Base）。
-- 预生成默认**整任务**按句长全局排序：片段合成完立即写入该块的中间 PCM 文件（int16，不占内存），块凑齐后读回组装并交给写盘线程编码，最终块落盘成功后才删除该中间文件；任务内所有章节一起按长度排序。`NOVEL_TTS_READER_WINDOW_CHARS`（默认 0=整任务；正数才按字符切窗）可用于限制临界磁盘占用。旧的 `NOVEL_TTS_READER_GROUP_SENTENCES`（默认 `batch_size × 6`）只在 `NOVEL_TTS_READER_USE_CACHE=1` 的逐块缓存路径下生效。
+- 预生成默认**整任务**按句长全局排序：单书任务覆盖整本书的全部章节，多书批量任务（`/batch`）把全部所选电子书的待合成块合进同一个句池一起按长度排序切批（不再逐本串行）；片段合成完立即写入该块的中间 PCM 文件（int16，不占内存），块凑齐后读回组装并交给写盘线程编码，最终块落盘成功后才删除该中间文件。`NOVEL_TTS_READER_WINDOW_CHARS`（默认 0=整任务；正数才按字符切窗）可用于限制临界磁盘占用。旧的 `NOVEL_TTS_READER_GROUP_SENTENCES`（默认 `batch_size × 6`）只在 `NOVEL_TTS_READER_USE_CACHE=1` 的逐块缓存路径下生效。
 - 中途停止可续跑：中间片段落在 `voices/<variant>/partial/*.part`，停止/服务重启后保留；下次同音色同参数启动会按块文本 hash + 合成配置校验后只补缺失片段，块最终落盘成功后删除对应 `.part`。
 - 续跑参数自动沿用：`.part` 文件头保存了产生它的合成配置；下次同一个音色/语速（variant 目录）且本次待生成块有中间文件时，会自动沿用历史 `engine`、`sampling`、`auto_markup`、`sample_rate`（显式传入 `engine` 时以调用方为准），只复用块文本 hash 与合成配置都匹配的片段。输出格式/码率、句末停顿等不影响中间音频的参数不参与复用校验，可按本次选择重新编码。
 - 语料管理页（`/corpus`）选中电子书后，详情下方会显示本书所有音色版本未最终落盘的中间文件数量 / 大小；点「删除中间生成数据」确认后会清空这些 `.part` 文件，不影响最终语料，正在生成的书需先停止任务。
-- 批量页「合成块」统计的是按句长全局排序后的**合成批**（每批最多 `batch_size` 个片段），不是原来按连续 10 句落的输出块；整个任务按全部片段排序后固定分批，复用的中间片段仍占原批次位置，因此续跑不会改变分批。
+- 语料管理页的「删除所选电子书语料」只删除所选书的全部朗读语料，保留电子书登记与章节文本；删除后这些书仍会出现在 `/batch` 的「已收录的电子书」列表中，可重新选择合成。
+- 批量页「合成块」统计的是按句长全局排序后的**合成批**（每批最多 `batch_size` 个片段），不是原来按连续 10 句落的输出块；多书任务按全部所选书的片段一起排序后固定分批，复用的中间片段仍占原批次位置，因此续跑不会改变分批。
 - 显存：`NOVEL_TTS_CODEC_MAX_FRAMES`（默认 320 帧 ≈ 26 s）、`NOVEL_TTS_EMPTY_CACHE=0`。
 - 预生成存储：`NOVEL_TTS_READER_FORMAT`、`NOVEL_TTS_READER_BITRATE`、
   `NOVEL_TTS_READER_CHUNK_SENTENCES`（默认 10）、`NOVEL_TTS_READER_USE_CACHE`。
@@ -238,7 +241,7 @@ python -m novel_tts service install|status|uninstall   # 默认不注册；会�
 | POST | `/api/v1/reader/books/{book_id}/corpus/delete` | 按「所选音色 × 所选章节」批量删除已生成语料 |
 | GET/PUT/DELETE | `/api/v1/reader/pauses` | 句末停顿配置（毫秒）：只写 manifest，不写进预生成音频；可在 `/batch` 页面配置 |
 | POST | `/api/v1/voices/{id}/evaluate` | 按音色执行一次简单合成评估（预估校准） |
-| GET | `/api/v1/reader/books/{id}/chapters/{c}/chunks/{k}/audio` · `/manifest` | 块音频 / 逐句时间轴 |
+| GET | `/api/v1/reader/books/{id}/chapters/{c}/chunks/{k}/audio` · `/manifest` | 块音频 / 引擎片段时间轴（可回溯原句） |
 | GET | `/api/v1/reader/by-md5/{book_md5}` | 按书 md5 发现章节 × 音色语料 |
 | GET | `/healthz` · `/readyz` · `/api/v1/system/info` | 健康与系统信息 |
 

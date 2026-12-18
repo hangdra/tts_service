@@ -234,7 +234,7 @@
     <div id="batchLine" class="hint" style="margin-top:4px"></div>
     <div id="phaseLine" class="status muted" style="margin-top:6px">等待开始</div>
     <div class="stats" style="grid-template-columns:repeat(2,1fr)">
-      <div class="stat"><b id="chunkStat">0/—</b><span>合成块（排序后长度相近的分批，整批写入中间文件即完成）</span></div>
+      <div class="stat"><b id="chunkStat">0/—</b><span>合成块（全部所选书的句子统一按长度排序后切批，整批写入中间文件即完成）</span></div>
       <div class="stat"><b id="intermediateStat">0 字 / 0 句 / 0 块</b><span>中间态完成数据（等待合并最终落盘）</span></div>
     </div>
     <div class="stats" id="timeStats">
@@ -253,7 +253,7 @@
       <div class="perf-value" id="rtfValue">—</div>
       <div class="hint" id="rtfDetail">最近 5 条真实合成记录：加载中…</div>
     </div>
-    <div class="hint" id="batchHint" style="margin-top:6px">为了吃满 GPU，整个任务的句子（可跨多个章节）会一起按长度排序后再切批合成；勾选多本电子书时会按列表顺序逐本执行，进度按全部所选电子书汇总。片段音频即时写入该块的中间文件（任务停止后保留，下次继续复用，不占内存），每个块凑齐就立即组装写入磁盘，所以「已合成」可能跨章节跳增。Opus 编码与写盘在后台线程进行，不阻塞下一批合成。显存空闲低于预警线时页面顶部会给出提醒，低于安全线会拒绝新任务，避免显存打满卡死。</div>
+    <div class="hint" id="batchHint" style="margin-top:6px">为了吃满 GPU，勾选的全部电子书会先切开段落、把所有句子放进同一个句池，统一按长度排序后再切批合成（不是一本书一本书串行做），因此每批里的句子长短更接近；进度按全部所选电子书汇总。片段音频即时写入该块的中间文件（任务停止后保留，下次继续复用，不占内存），每个块凑齐就立即组装写入磁盘，所以「已合成」可能跨书、跨章节跳增。Opus 编码与写盘在后台线程进行，不阻塞下一批合成。显存空闲低于预警线时页面顶部会给出提醒，低于安全线会拒绝新任务，避免显存打满卡死。</div>
     <div class="book-progress" id="bookProgress"></div>
     <div class="actions" style="margin-top:14px">
       <button class="primary" id="startBtn" disabled>开始合成</button>
@@ -664,7 +664,7 @@
       '<span class="muted"> · ' + totalChapters + ' 章 · ' + fmtInt(totalChars) + ' 字</span>' +
       lines +
       (hint ? '<div class="hint">' + esc(hint) + '</div>' : '') +
-      '<div class="hint">消费端按每本书的 md5 / 章节 md5 发现语料后可直接下载；多本按列表顺序逐本合成。</div>';
+      '<div class="hint">消费端按每本书的 md5 / 章节 md5 发现语料后可直接下载；多本的句子会合并进同一个按长度排序的句池一起合成。</div>';
   }
 
   function applyStatusRows(entry, data) {
@@ -1391,7 +1391,8 @@
           (current.title ? ' · ' + current.title : '') +
           (current.chunk != null ? ' · 第 ' + (Number(current.chunk) + 1) + ' 块' : '');
       } else if (saving) {
-        phase = '正在写入磁盘' + (bookPrefix ? ' ' + bookPrefix : '') +
+        const savingBookPrefix = saving.book_name ? '《' + saving.book_name + '》' : bookPrefix;
+        phase = '正在写入磁盘' + (savingBookPrefix ? ' ' + savingBookPrefix : '') +
           (saving.title ? ' · ' + saving.title : '') +
           (saving.chunk != null ? ' · 第 ' + (Number(saving.chunk) + 1) + ' 块' : '');
       } else {
@@ -1402,7 +1403,9 @@
         phase = nextBook ? '正在准备下一本：《' + nextBook + '》' : '正在合成';
       }
       if (hasCurrent && saving) {
-        phase += ' · 写入第 ' + (Number(saving.chunk) + 1) + ' 块';
+        const savingBookPrefix = saving.book_name && saving.book_id !== current.book_id
+          ? '《' + saving.book_name + '》' : '';
+        phase += ' · 写入' + savingBookPrefix + '第 ' + (Number(saving.chunk) + 1) + ' 块';
       }
     } else if (source.status === 'done') {
       phase = '已完成' + (source.message ? ' · ' + source.message : '');
@@ -1419,12 +1422,13 @@
     $('#phaseLine').className = 'status ' + (source.status === 'error' ? 'danger' :
       source.status === 'done' ? 'success' : 'muted');
     const aggregated = Array.isArray(source.items) && source.items.length > 0;
-    const chunkDone = aggregated
-      ? Number(source.task_chunks_done || 0)
-      : Number(source.synth_batches_done || 0);
-    const chunkTotal = aggregated
-      ? Number(source.task_chunks_total || 0)
-      : Number(source.synth_batches_total || 0);
+    const useSynthBatches = !aggregated || Number(source.synth_batches_total || 0) > 0;
+    const chunkDone = useSynthBatches
+      ? Number(source.synth_batches_done || 0)
+      : Number(source.task_chunks_done || 0);
+    const chunkTotal = useSynthBatches
+      ? Number(source.synth_batches_total || 0)
+      : Number(source.task_chunks_total || 0);
     const chunkPct = chunkTotal > 0
       ? Math.max(0, Math.min(100, chunkDone / chunkTotal * 100))
       : (source.status === 'done' && chunkDone > 0 ? 100 : 0);

@@ -16,7 +16,13 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from ..platform import audio
-from ..services import library, pauses as pause_service, storage, synth_stats
+from ..services import (
+    library,
+    markup_config,
+    pauses as pause_service,
+    storage,
+    synth_stats,
+)
 
 router = APIRouter(tags=["reader"], prefix="/api/v1/reader")
 
@@ -57,6 +63,25 @@ class PauseSettingsRequest(BaseModel):
     pauses: dict[str, int] = Field(
         default_factory=dict,
         description="句末符号 → 停顿时长（毫秒）。支持 。！？!?…‥；;，,、：:. 以及 default / empty",
+    )
+
+
+class InlineMarkupSettingsRequest(BaseModel):
+    engines: dict[str, bool] = Field(
+        default_factory=dict,
+        description="引擎名 → 是否启用内联标记/instruct；只更新传入的引擎",
+    )
+    default: bool | None = Field(
+        default=None,
+        description="未列出的引擎默认是否启用；不传则保持当前值",
+    )
+    quote_aware: dict[str, bool] = Field(
+        default_factory=dict,
+        description="引擎名 → 是否能把双引号内容识别为连续对白；只更新传入的引擎",
+    )
+    quote_default: bool | None = Field(
+        default=None,
+        description="未列出的引擎默认是否识别双引号对白；不传则保持当前值",
     )
 
 
@@ -875,6 +900,7 @@ def reader_config() -> dict:
         "settings": library.reader_settings(),
         "last_task": library.last_task(),
         "pauses": pause_service.current(),
+        "inline_markup": markup_config.describe(),
         "profiles": audio.reader_profiles(),
         "ffmpeg_available": audio.ffmpeg_available(),
     }
@@ -898,6 +924,32 @@ def put_pauses(req: PauseSettingsRequest) -> dict:
 def reset_pauses() -> dict:
     """恢复默认的句末停顿配置。"""
     return pause_service.reset()
+
+
+@router.get("/inline-markup")
+def get_inline_markup() -> dict:
+    """按引擎的内联标记开关：false 时跳过自动分析、按标记切分和 instruct。"""
+    return markup_config.describe()
+
+
+@router.put("/inline-markup")
+def put_inline_markup(req: InlineMarkupSettingsRequest) -> dict:
+    """更新并持久化引擎开关；只改传入的引擎项。"""
+    try:
+        return markup_config.update(
+            req.engines,
+            default=req.default,
+            quote_aware=req.quote_aware,
+            quote_default=req.quote_default,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+
+
+@router.delete("/inline-markup")
+def reset_inline_markup() -> dict:
+    """恢复默认的引擎内联标记开关。"""
+    return markup_config.reset()
 
 
 @router.get("/settings")

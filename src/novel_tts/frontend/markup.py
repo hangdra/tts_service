@@ -24,7 +24,7 @@ from typing import Any, Iterable
 from . import segment
 from .clean import clean_text
 
-MARKUP_VERSION = 1
+MARKUP_VERSION = 2
 DOC_FILENAME = "内联情绪标记规范.md"
 DOC_RELATIVE_PATH = f"docs/{DOC_FILENAME}"
 MIN_EMOTION_SCORE = 1.0
@@ -118,6 +118,18 @@ _OPEN_QUOTES = {
     '"': '"',
 }
 _CLOSE_QUOTES = {v: k for k, v in _OPEN_QUOTES.items() if k != v}
+_SENTENCE_PUNCT = "。！？!?…‥"
+_SPEECH_VERB_WORDS = (
+    r"说道|说|问道|问|答道|答|喊道|喊|叫道|叫|吼道|吼|笑道|笑|怒道|怒|"
+    r"骂道|骂|念道|念|叹道|叹|喝道|喝|嚷道|嚷|呼道|呼|吟道|吟|"
+    r"低语|喃喃|嘀咕|嘟囔"
+)
+_SPEECH_VERB_END_RE = re.compile(rf"(?:{_SPEECH_VERB_WORDS}|道)$")
+_SPEECH_SUFFIX_RE = re.compile(
+    rf"^[，,]?\s*[\u4e00-\u9fff]{{0,4}}(?:{_SPEECH_VERB_WORDS}|道)"
+)
+# 这些字前面的“道”通常不是“说道”的“道”（知道 / 难道 / 味道 …）。
+_NON_SPEECH_DAO_PREFIX = set("知难味街门频报公霸厚人通轨")
 
 
 @dataclass
@@ -132,6 +144,8 @@ class MarkupEvent:
 class MarkupPart:
     text: str
     emotion: str | None = None
+    #: ``dialogue`` = 完整双引号对白；``narration`` = 旁白；None = 未分类/混合。
+    kind: str | None = None
 
 
 @dataclass
@@ -322,6 +336,33 @@ def _event_scope_end(
     return n
 
 
+def _enclosing_quote_bounds(
+    chars: list[str],
+    info: dict[str, Any],
+    offset: int,
+    depth: int,
+) -> tuple[int | None, int | None]:
+    """返回 offset 所在最内层引号的 (开引号下标, 闭引号下标)。
+
+    只处理引号，不处理普通括号；找不到时返回 ``(None, None)``。
+    """
+    if depth <= 0:
+        return None, None
+    opener: int | None = None
+    for i in range(min(offset, len(chars)) - 1, -1, -1):
+        if info["depthBefore"][i] == depth - 1 and info["depthAfter"][i] == depth:
+            if chars[i] in _OPEN_QUOTES:
+                opener = i
+            break
+    closer: int | None = None
+    for j in range(offset, len(chars)):
+        if info["depthBefore"][j] == depth and info["depthAfter"][j] < depth:
+            if chars[j] in _CLOSE_QUOTES or chars[j] == '"':
+                closer = j
+            break
+    return opener, closer
+
+
 def parse_inline_markup(text: str) -> ParsedMarkup:
     """剥离已知内联标签，返回带情绪归属的纯文本分段。"""
     raw = "" if text is None else str(text)
@@ -349,8 +390,19 @@ def parse_inline_markup(text: str) -> ParsedMarkup:
     for offset, event_order, tag in raw_events:
         depth = int(info["depthBefore"][offset]) if offset < len(chars) else 0
         end = _event_scope_end(chars, info, offset, depth)
-        if end > offset:
-            events.append(MarkupEvent(offset=offset, end=end, emotion=tag, order=event_order))
+        start = offset
+        if depth > 0:
+            opener, closer = _enclosing_quote_bounds(chars, info, offset, depth)
+            if opener is not None:
+                # 标签在引号内容最前面（自动标记就是这种情况）时，开引号也属于
+                # 该对白片段，否则它会单独落在前一个旁白片段尾部。
+                if not plain[opener + 1 : offset].strip():
+                    start = opener
+            if closer is not None:
+                # 闭引号同样归入对白片段，避免出现只有引号的孤立片段。
+                end = max(end, closer + 1)
+        if end > start:
+            events.append(MarkupEvent(offset=start, end=end, emotion=tag, order=event_order))
 
     # 计算每个区间最终生效的标签：起点最晚者覆盖早先标签；同起点时后写者优先。
     bounds = {0, len(chars)}
@@ -392,7 +444,13 @@ def parse_inline_markup(text: str) -> ParsedMarkup:
 
 def strip_inline_markup(text: str) -> str:
     """只去掉已知情绪标签，未知方括号内容保留。"""
-    return parse_inline_markup(text).plain_text
+    raw = "" if text is None else str(text)
+
+    def _replace(match: re.Match[str]) -> str:
+        return "" if _known_tag_from_match(match) else match.group(0)
+
+    # 只做标签剥离，不分析作用域；引擎不支持 instruct 时也用它安全跳过语气处理。
+    return _TAG_RE.sub(_replace, raw)
 
 
 def split_marked_segments(marked_text: str) -> list[MarkedSegment]:
@@ -492,7 +550,7 @@ _CUE_PATTERNS: dict[str, tuple[tuple[str, float], ...]] = {
         ),
     ),
     "news": (
-        (r"据报道|据悉|消息|宣布|公布|记者|新闻|今日|目前|官方|发言人|通报", 1.8),
+        (r"据报道|据悉|消息|宣布|公布|记者|新闻|今日电|今日讯|今日快讯|今日要闻|目前|官方|发言人|通报", 1.8),
         (r"本台|最新|发布会|通告", 1.2),
         (
             r"\b(?:report(?:ed|s)?|news|announc(?:e|ed|ement)|according to|"
@@ -673,6 +731,87 @@ def _sentence_kind(has_dialogue: bool) -> str:
     return "dialogue" if has_dialogue else "narration"
 
 
+def _looks_like_dialogue(
+    raw_sentence: str,
+    span: DialogueSpan,
+    content_plain: str,
+) -> bool:
+    """判断一对引号包住的是对白，而不是被引用的专名/术语。
+
+    对白的常见特征：句末标点、引号前有冒号或“说/道/问/答”等提示、
+    引号后有“他说/她问道”等转述，或者用户已经显式写了情绪标签。
+    像 ``原来龙入海为“南天三奇”之首`` 这种没有句末标点、前后也没有
+    说话提示的短引号，视为被引用的专名，不参与自动情绪标记。
+    """
+    if not content_plain.strip():
+        return False
+    raw_content = raw_sentence[span.start : span.end]
+    if _dialogue_marker(raw_content):
+        return True
+    if any(ch in content_plain for ch in _SENTENCE_PUNCT):
+        return True
+
+    before = raw_sentence[: span.start]
+    if before and before[-1] in _OPEN_QUOTES:
+        before = before[:-1]
+    before = before.rstrip()
+    if before.endswith(("：", ":")):
+        return True
+    match = _SPEECH_VERB_END_RE.search(before)
+    if match:
+        token = match.group(0)
+        if token != "道":
+            return True
+        prev = before[match.start() - 1] if match.start() > 0 else ""
+        if prev not in _NON_SPEECH_DAO_PREFIX:
+            return True
+
+    after = raw_sentence[span.end + 1 :].lstrip()
+    return bool(_SPEECH_SUFFIX_RE.match(after))
+
+
+def split_dialogue_parts(text: str) -> list[MarkupPart]:
+    """按“完整对白 / 旁白”边界切分一段文本，不拆开引号。
+
+    只有在 :func:`_looks_like_dialogue` 判定为对白时，双引号及其内部文字才
+    会作为独立的 ``dialogue`` 片段；被引用的专名、术语仍留在旁白片段里。
+    返回的片段按原文本顺序排列，文本拼接后与输入完全一致。
+    """
+    raw = "" if text is None else str(text)
+    if not raw:
+        return []
+    dialogue_spans = [
+        span
+        for span in _quote_spans(raw)
+        if _looks_like_dialogue(
+            raw,
+            span,
+            strip_inline_markup(raw[span.start : span.end]).strip(),
+        )
+    ]
+    if not dialogue_spans:
+        return [MarkupPart(text=raw, emotion=None, kind="narration")]
+
+    parts: list[MarkupPart] = []
+    cursor = 0
+    for span in dialogue_spans:
+        start = span.start - 1  # 含开引号
+        end = span.end + 1  # 含闭引号
+        if start < cursor:
+            continue
+        if start > cursor:
+            piece = raw[cursor:start]
+            if piece:
+                parts.append(MarkupPart(text=piece, emotion=None, kind="narration"))
+        quote = raw[start:end]
+        if quote:
+            parts.append(MarkupPart(text=quote, emotion=None, kind="dialogue"))
+        cursor = end
+    if cursor < len(raw):
+        parts.append(MarkupPart(text=raw[cursor:], emotion=None, kind="narration"))
+    return parts or [MarkupPart(text=raw, emotion=None, kind="narration")]
+
+
 def _analyze_sentence(
     raw: str,
     *,
@@ -682,7 +821,15 @@ def _analyze_sentence(
     auto: bool,
 ) -> tuple[str, SentenceAnalysis]:
     raw_sentence = "" if raw is None else str(raw)
-    spans = _quote_spans(raw_sentence)
+    spans = [
+        span
+        for span in _quote_spans(raw_sentence)
+        if _looks_like_dialogue(
+            raw_sentence,
+            span,
+            strip_inline_markup(raw_sentence[span.start : span.end]).strip(),
+        )
+    ]
     parsed = parse_inline_markup(raw_sentence)
     plain_sentence = parsed.plain_text
     narration = _without_spans(raw_sentence, spans)
@@ -1058,7 +1205,9 @@ def markup_spec_markdown() -> str:
             "`annotate_inline_markup()` / `analyze_text_emotion()` 会按句子分析：",
             "",
             "1. 先按 `R1–R7` 规则分句，保留原文本布局。",
-            "2. 只识别最外层双引号对白：中文弯引号 `“”`、直引号 `\"...\"`、`「」`、`『』`。",
+            "2. 只识别最外层双引号对白：中文弯引号 `“”`、直引号 `\"...\"`、`「」`、`『』`。"
+            "没有句末标点、引号前后也没有“说/道/问/答”等说话提示的短引号，"
+            "视为被引用的专名或术语，不自动加标签。",
             "3. 当前对白本身的语气词/标点 + 本句引号外旁白提示（如“怒吼道”“低声说”）权重最高；"
             "上一句、下一句按较低权重补充上下文。",
             "4. 有足够明确的情绪线索才加标签；没有明确线索时按自然语气朗读，不强行造标签。",
@@ -1081,12 +1230,21 @@ def markup_spec_markdown() -> str:
             "- 合成管线会先解析标记：朗读给引擎的文本不包含 `[happy]` 等标签，"
             "同时把情绪转成引擎的 `instruct` 指令，因此实际朗读文本与“标记后文本”一致。",
             "- 同一句里跨越不同情绪的片段会拆成带各自指令的片段合成，再按原句顺序拼接；"
-            "句间停顿与时间轴仍按原句返回。",
+            "自动标记插在引号内容开头时，开引号、正文与闭引号整体归入对白片段，"
+            "只有标点或空白的片段会并入相邻语音片段，不会单独送引擎；"
+            "manifest 的 segments[] 按实际送引擎的片段展开，用 index / part_index / part_count / "
+            "sentence_text 回溯原句；句末停顿只放在该句最后一个片段。",
             "- 语音后续处理、缓存键与“是否带标记”相关：带标记文本和纯文本不会误用同一份缓存。",
+            "- 引擎是否启用内联标记由 `data/readaloud/inline-markup.json` 按引擎配置"
+            "（`engines.<引擎名>`，未列出的引擎使用 `default`）："
+            "`qwen3tts` / `mlx` 默认 `false`，`mock` 默认 `true`。"
+            "为 `false` 时语气处理整体跳过：不自动分析、不按标记切分、不生成 `instruct`，"
+            "只剥离已知标签；另有 `quote_aware`（按引擎，默认 `true`）控制无标签时是否按完整对白/旁白切分，"
+            "为 `false` 时整句作为一个合成单元。",
             "- 情绪是否产生可听差异取决于引擎是否支持自然语言指令："
             "支持 `instruct` 的 CustomVoice/设计音色会使用情绪指令；"
-            "不支持指令的 0.6B CustomVoice 或 Base 克隆引擎仍会严格去掉标记、保持文本一致，"
-            "但可能忽略情绪色彩。",
+            "不支持指令的 0.6B CustomVoice 或 Base 克隆引擎即使配置为 `true`，"
+            "也只会保持文本一致、忽略情绪色彩。",
             "",
             "## 5. 代码与接口",
             "",
@@ -1113,11 +1271,15 @@ def markup_spec_markdown() -> str:
             "| `GET` | `/api/v1/tts/markup/spec.md` | 直接下载/查看本 Markdown |",
             "| `POST` | `/api/v1/tts/markup/spec/export` | 将本规范写回 `docs/内联情绪标记规范.md` |",
             "| `POST` | `/api/v1/tts/markup/annotate` | 输入 `{text, auto_markup?}`，返回标记后文本和逐句分析 |",
+            "| `GET` | `/api/v1/reader/inline-markup` | 查询各引擎是否启用内联标记及配置文件路径 |",
+            "| `PUT` | `/api/v1/reader/inline-markup` | 更新引擎开关并写回 `inline-markup.json` |",
+            "| `DELETE` | `/api/v1/reader/inline-markup` | 恢复默认引擎开关 |",
             "",
             "合成请求（`/v1/audio/speech` 与 `/api/v1/tts`）新增可选字段：",
             "",
             "- `auto_markup`（默认 `true`）：对请求文本自动执行上面的对话情绪分析；"
-            "设为 `false` 时只解析调用方自己写的标记。",
+            "设为 `false` 时只解析调用方自己写的标记。引擎配置为 `false` 时该字段被忽略，"
+            "并且不会按标签切分。",
             "- 请求中显式携带的已知标签始终会被解析，标签本身不会被朗读。",
             "",
             "## 6. 查询并写入 .md",
@@ -1139,7 +1301,8 @@ def markup_spec_markdown() -> str:
             "极短中性对白可能识别不到，可手动补标签。",
             "- 目前只识别双引号对白；单引号 `'...'` 里的英文缩写不会被误认为对白。",
             "- 嵌套引号只分析最外层对白；内层引号随外层一起朗读。",
-            "- 引擎不支持的指令不会让朗读内容改变，只会影响情绪色彩。",
+            "- 引擎配置为 `false` 时不会做内联标记切分与 instruct，整句始终整体合成；"
+            "引擎配置为 `true` 但模型不支持 instruct 时，标签只被剥离，情绪色彩不生效。",
             "",
         ]
     )
@@ -1177,6 +1340,7 @@ __all__ = [
     "emotion_instruction",
     "parse_inline_markup",
     "strip_inline_markup",
+    "split_dialogue_parts",
     "split_marked_segments",
     "annotate_sentences",
     "annotate_inline_markup",

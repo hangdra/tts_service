@@ -200,6 +200,38 @@ def test_delete_corpus_full_chapter_list_deletes_whole_voice(client: TestClient)
     _cleanup(client)
 
 
+def test_deleting_all_corpus_keeps_book_in_registered_list(client: TestClient) -> None:
+    """语料管理里删除整本语料只删朗读数据，电子书仍留在已收录列表（批量合成页可见）。"""
+    _voice_a, _voice_b, variants = _setup(client)
+    url = f"/api/v1/reader/books/{BOOK_ID}/corpus/delete"
+    for variant in variants.values():
+        resp = client.post(url, json={"voices": [variant], "chapters": None})
+        assert resp.status_code == 200, resp.text
+    assert client.get(f"/api/v1/reader/books/{BOOK_ID}/corpus").json()["voices"] == []
+
+    listed = client.get("/api/v1/reader/books").json()["books"]
+    book = next((item for item in listed if item["book_id"] == BOOK_ID), None)
+    assert book is not None, "删除语料后电子书不应从已收录列表消失"
+    assert book["variants"] == 0
+    assert book["total"] == len(CHAPTERS)
+
+    # 批量合成页仍能选到这本书并列出章节
+    status = client.get(f"/api/v1/reader/books/{BOOK_ID}/status").json()
+    assert len(status["chapters"]) == len(CHAPTERS)
+    assert all(chapter["ready"] is False for chapter in status["chapters"])
+
+    # 批量合成页的电子书列表接口返回它
+    assert client.get("/batch").text.find("/api/v1/reader/books") >= 0
+    _cleanup(client)
+
+
+def test_corpus_page_bulk_delete_calls_corpus_delete(client: TestClient) -> None:
+    """整本删除按钮走语料删除接口，不能删掉电子书登记。"""
+    html = client.get("/corpus").text
+    assert "/corpus/delete" in html
+    assert "保留电子书登记" in html
+
+
 def test_delete_corpus_validation(client: TestClient) -> None:
     voice_a, _voice_b, variants = _setup(client)
     variant_a = variants[voice_a["voice_id"]]

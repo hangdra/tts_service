@@ -189,16 +189,7 @@ def _regenerate_response(
     result,
 ) -> dict:
     audio_bytes = audio.to_wav_bytes(result.audio, result.sample_rate)
-    segments = [
-        {
-            "text": s.text,
-            "start_ms": s.start_ms,
-            "duration_ms": s.duration_ms,
-            "pause_after_ms": s.pause_after_ms,
-            "index": s.index,
-        }
-        for s in result.segments
-    ]
+    segments = synth_service._segments_payload(result.segments)
     public = store.put(
         text,
         voice_config,

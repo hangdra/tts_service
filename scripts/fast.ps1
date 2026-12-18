@@ -1,4 +1,4 @@
-param(
+﻿param(
   [switch]$Detach,
   [int]$Port = 8787
 )

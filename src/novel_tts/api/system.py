@@ -11,6 +11,7 @@ from .. import __version__
 from ..config import settings
 from ..engines import default_engine_name, list_engines
 from ..platform import audio, paths
+from ..services import markup_config
 from ..services import voices as voice_service
 from ..studio import pool
 
@@ -74,6 +75,7 @@ def info() -> dict:
         "vram": vram,
         "default_engine": default_engine_name(),
         "engines": list_engines(),
+        "inline_markup": markup_config.describe(),
         "voices": len(voice_service.list_voices()),
         "preset_pool": pool.pool_size(),
         "port": settings.port,

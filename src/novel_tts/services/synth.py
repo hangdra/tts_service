@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import numpy as np
 
@@ -31,6 +31,7 @@ from ..config import settings
 from ..engines import TTSEngine, get_engine
 from ..frontend import clean, markup, normalize, segment
 from ..platform import audio, paths
+from . import markup_config
 from . import pauses as pause_service
 from . import partials
 from . import quality, tts_cache
@@ -67,7 +68,7 @@ def interactive_pending() -> bool:
 
 
 #: 文本前端 / 缓存键规则变化时递增，旧条目会自然失配而不是返回过期音频
-CACHE_PIPELINE_VERSION = 2
+CACHE_PIPELINE_VERSION = 5
 MARKUP_PIPELINE_VERSION = markup.MARKUP_VERSION
 MARKUP_PART_PAUSE_MS = 60
 
@@ -78,6 +79,8 @@ class SpeechPart:
 
     text: str
     emotion: str | None = None
+    #: ``dialogue`` / ``narration``（按对白旁白切分时写入）；None 表示未分类。
+    kind: str | None = None
 
 
 @dataclass
@@ -89,6 +92,17 @@ class SpeechUnit:
 
 
 @dataclass
+class SegmentPartInfo:
+    """一个句子内部真正送引擎的片段及其在句子音频里的时间。"""
+
+    text: str
+    start_ms: int
+    duration_ms: int
+    pause_after_ms: int = 0
+    kind: str | None = None
+
+
+@dataclass
 class SegmentInfo:
     text: str
     start_ms: int
@@ -96,6 +110,8 @@ class SegmentInfo:
     pause_after_ms: int
     # 在调用方给定的句子列表里的下标（便于阅读器把时间轴映射回页面句子）
     index: int = -1
+    #: 句子内部的引擎片段；manifest 里的 segments[] 按这些片段展开。
+    parts: list[SegmentPartInfo] = field(default_factory=list)
 
 
 @dataclass
@@ -131,6 +147,16 @@ def _engine_for(voice: VoiceAsset, engine_name: str | None):
     return get_engine(engine_name or voice.engine_hint)
 
 
+def _uses_inline_markup(engine: Any) -> bool:
+    """引擎是否启用内联标记（情绪 instruct / 按标记切分）。"""
+    return markup_config.enabled(getattr(engine, "name", ""))
+
+
+def _uses_quote_dialogue(engine: Any) -> bool:
+    """引擎是否能识别双引号内是一段连续对白，从而按对白/旁白切分。"""
+    return markup_config.quote_aware(getattr(engine, "name", ""))
+
+
 def engine_name_for(voice: VoiceAsset, engine_name: str | None = None) -> str:
     """返回实际会用的引擎名（考虑 NOVEL_TTS_ENGINE 与不可用回退）。"""
     return _engine_for(voice, engine_name).name
@@ -148,67 +174,177 @@ def _has_speakable(text: str) -> bool:
     return any(ch.isalnum() for ch in text)
 
 
-def _unit_from_marked_sentence(raw_sentence: str) -> SpeechUnit | None:
-    """把带内联标记的一个分句拆成可合成片段；返回的 ``text`` 已不含标记。"""
+def _unit_from_parts(items: list[markup.MarkupPart]) -> SpeechUnit | None:
+    """把带情绪归属的字符流规整成 SpeechUnit。
+
+    空白按字符级归一化，保证 ``unit.text == "".join(part.text)``；没有可发声
+    字符的片段（孤立引号、标点、空白）合并到相邻片段，避免单独送给引擎，
+    也避免切分后丢失或重复文本。
+    """
+    normalized: list[tuple[str, str | None, str | None]] = []
+    seen_nonspace = False
+    pending_space_emotion: str | None = None
+    pending_space_kind: str | None = None
+    has_pending_space = False
+    for item in items:
+        for ch in item.text:
+            if ch.isspace():
+                if not seen_nonspace:
+                    continue
+                if not has_pending_space:
+                    pending_space_emotion = item.emotion
+                    pending_space_kind = item.kind
+                    has_pending_space = True
+                continue
+            if has_pending_space:
+                normalized.append((" ", pending_space_emotion, pending_space_kind))
+                pending_space_emotion = None
+                pending_space_kind = None
+                has_pending_space = False
+            normalized.append((ch, item.emotion, item.kind))
+            seen_nonspace = True
+    if not normalized:
+        return None
+    plain = "".join(ch for ch, _, _ in normalized)
+    if not _has_speakable(plain):
+        return None
+
+    parts: list[SpeechPart] = []
+    for ch, emotion, kind in normalized:
+        if parts and parts[-1].emotion == emotion and parts[-1].kind == kind:
+            parts[-1].text += ch
+        else:
+            parts.append(SpeechPart(text=ch, emotion=emotion, kind=kind))
+
+    merged: list[SpeechPart] = []
+    pending_prefix = ""
+    for part in parts:
+        if not _has_speakable(part.text):
+            if merged:
+                merged[-1].text += part.text
+            else:
+                pending_prefix += part.text
+            continue
+        text = pending_prefix + part.text
+        pending_prefix = ""
+        if (
+            merged
+            and merged[-1].emotion == part.emotion
+            and merged[-1].kind == part.kind
+        ):
+            merged[-1].text += text
+        else:
+            merged.append(SpeechPart(text=text, emotion=part.emotion, kind=part.kind))
+    if pending_prefix and merged:
+        merged[-1].text += pending_prefix
+    if not merged:
+        return None
+    return SpeechUnit(
+        text="".join(part.text for part in merged),
+        parts=merged,
+    )
+
+
+def _unit_from_marked_sentence(
+    raw_sentence: str,
+    *,
+    split_markup: bool = True,
+    split_dialogue: bool = False,
+) -> SpeechUnit | None:
+    """把一个分句转成可合成单元；返回的 ``text`` 已不含标记。
+
+    ``split_markup=False`` 时只剥离已知标签，不分析情绪、不按标签切段：
+    用于不支持 instruct 的引擎，整句始终是一个合成单元。
+    """
     raw = (raw_sentence or "").strip()
     if not raw:
         return None
+    if not split_markup:
+        items = (
+            markup.split_dialogue_parts(markup.strip_inline_markup(raw))
+            if split_dialogue
+            else [markup.MarkupPart(text=markup.strip_inline_markup(raw), emotion=None)]
+        )
+        return _unit_from_parts(items)
     parsed = markup.parse_inline_markup(raw)
-    parts: list[SpeechPart] = []
-    for item in parsed.parts:
-        text = re.sub(r"\s+", " ", item.text).strip()
-        if not text or not _has_speakable(text):
-            continue
-        parts.append(SpeechPart(text=text, emotion=item.emotion))
-    if not parts:
-        fallback = re.sub(r"\s+", " ", parsed.plain_text).strip()
-        if not fallback:
-            return None
-        parts = [SpeechPart(text=fallback)]
-    plain = re.sub(r"[ \t]{2,}", " ", parsed.plain_text).strip()
-    if not plain:
-        return None
-    return SpeechUnit(text=plain, parts=parts)
+    if split_dialogue and not parsed.events:
+        # 没有内联标签时，按完整对白 / 旁白边界切分；有标签时以标签作用域为准。
+        return _unit_from_parts(markup.split_dialogue_parts(parsed.plain_text))
+    return _unit_from_parts(parsed.parts)
 
 
-def _units_from_marked_sentences(sentences: list[str]) -> list[SpeechUnit]:
+def _units_from_marked_sentences(
+    sentences: list[str],
+    *,
+    split_markup: bool = True,
+    split_dialogue: bool = False,
+) -> list[SpeechUnit]:
     units: list[SpeechUnit] = []
     for raw in sentences:
-        unit = _unit_from_marked_sentence(raw)
+        unit = _unit_from_marked_sentence(
+            raw,
+            split_markup=split_markup,
+            split_dialogue=split_dialogue,
+        )
         if unit is not None:
             units.append(unit)
     return units
 
 
-def _units_from_marked_text(marked_text: str) -> list[SpeechUnit]:
+def _units_from_marked_text(
+    marked_text: str,
+    *,
+    split_markup: bool = True,
+    split_dialogue: bool = False,
+) -> list[SpeechUnit]:
     """保留全文标签作用域，再切成 TTS 片段。"""
+    if not split_markup:
+        plain = markup.strip_inline_markup(marked_text)
+        units: list[SpeechUnit] = []
+        for sentence in segment.split_sentences(plain):
+            items = (
+                markup.split_dialogue_parts(sentence)
+                if split_dialogue
+                else [markup.MarkupPart(text=sentence, emotion=None)]
+            )
+            unit = _unit_from_parts(items)
+            if unit is not None:
+                units.append(unit)
+        return units
     units: list[SpeechUnit] = []
     for marked_segment in markup.split_marked_segments(marked_text):
-        parts: list[SpeechPart] = []
-        for item in marked_segment.parts:
-            text = re.sub(r"\s+", " ", item.text).strip()
-            if not text or not _has_speakable(text):
-                continue
-            parts.append(SpeechPart(text=text, emotion=item.emotion))
-        if not parts:
-            continue
-        plain = re.sub(r"[ \t]{2,}", " ", marked_segment.text).strip()
-        if not _has_speakable(plain):
-            continue
-        units.append(SpeechUnit(text=plain, parts=parts))
+        if split_dialogue and not any(part.emotion for part in marked_segment.parts):
+            items = markup.split_dialogue_parts(marked_segment.text)
+        else:
+            items = marked_segment.parts
+        unit = _unit_from_parts(items)
+        if unit is not None:
+            units.append(unit)
     return units
 
 
-def _plan_units(text: str, *, auto_markup: bool = True) -> list[SpeechUnit]:
+def _plan_units(
+    text: str,
+    *,
+    auto_markup: bool = True,
+    use_markup: bool = True,
+    split_dialogue: bool = False,
+) -> list[SpeechUnit]:
     cleaned = clean.clean_text(text)
     if not cleaned:
         raise ValueError("文本为空")
     normalized = normalize.normalize_for_speech(cleaned)
+    if not use_markup:
+        return _units_from_marked_text(
+            normalized,
+            split_markup=False,
+            split_dialogue=split_dialogue,
+        )
     marked = normalized
     if auto_markup:
         # annotate_inline_markup 会保留原布局，并只往双引号对白里插入标记。
         marked = markup.annotate_inline_markup(normalized, auto=True).annotated_text
-    return _units_from_marked_text(marked)
+    return _units_from_marked_text(marked, split_dialogue=split_dialogue)
 
 
 def _voice_with_emotion(voice: VoiceAsset, emotion: str | None) -> VoiceAsset:
@@ -249,7 +385,7 @@ def _markup_signature(units: list[SpeechUnit]) -> dict | None:
     }
 
 
-def _qc_piece(
+def _qc_piece_strict(
     piece: np.ndarray,
     sentence: str,
     voice: VoiceAsset,
@@ -356,6 +492,96 @@ def _qc_piece(
     )
 
 
+def _soft_slow_retry(
+    piece: np.ndarray,
+    sentence: str,
+    voice: VoiceAsset,
+    engine: TTSEngine,
+    speed: float,
+    sample_rate: int,
+    params: SamplingParams,
+    *,
+    retry_same_seed: bool = False,
+) -> tuple[np.ndarray, int]:
+    """长句整体语速偏慢时，换 seed / 单条重试并取更快的版本。
+
+    这不是硬性质检失败：换种子后仍慢也保留已生成的最快版本，不会让任务失败。
+    """
+    rate = quality.speech_rate_sec_per_char(piece, sample_rate, sentence)
+    if rate is None or rate <= quality.slow_sec_per_char():
+        return piece, 0
+
+    trials: list[SamplingParams] = []
+    if retry_same_seed:
+        # 批量里的“慢”可能来自批内 RNG 行位置；同样参数单独跑一次往往就正常。
+        trials.append(params)
+    if params.seed is not None:
+        for shift in range(1, quality.slow_retries() + 1):
+            trials.append(replace(params, seed=int(params.seed) + shift))
+    if not trials:
+        return piece, 0
+
+    best = piece
+    best_rate = rate
+    retries = 0
+    for trial_params in trials:
+        retries += 1
+        alt = engine.synthesize(
+            sentence,
+            voice,
+            speed=speed,
+            sample_rate=sample_rate,
+            sampling=trial_params,
+        )
+        alt = np.asarray(alt, dtype=np.float32)
+        report = quality.check_audio(alt, sample_rate, sentence)
+        if not report.ok:
+            continue
+        alt_rate = quality.speech_rate_sec_per_char(alt, sample_rate, sentence)
+        if alt_rate is None:
+            continue
+        if alt_rate < best_rate:
+            best = alt
+            best_rate = alt_rate
+        if alt_rate <= quality.slow_sec_per_char():
+            break
+    if best is not piece:
+        logger.warning(
+            "语速偏慢，重试后 %.3f→%.3f 秒/字: %r",
+            rate,
+            best_rate,
+            sentence[:40],
+        )
+    return best, retries
+
+
+def _qc_piece(
+    piece: np.ndarray,
+    sentence: str,
+    voice: VoiceAsset,
+    engine: TTSEngine,
+    speed: float,
+    sample_rate: int,
+    params: SamplingParams,
+    *,
+    retry_same_seed: bool = False,
+) -> tuple[np.ndarray, int]:
+    piece, retries = _qc_piece_strict(
+        piece, sentence, voice, engine, speed, sample_rate, params
+    )
+    piece, slow_retries = _soft_slow_retry(
+        piece,
+        sentence,
+        voice,
+        engine,
+        speed,
+        sample_rate,
+        params,
+        retry_same_seed=retry_same_seed,
+    )
+    return piece, retries + slow_retries
+
+
 def _synth_pieces(
     sentences: list[str],
     engine: TTSEngine,
@@ -365,6 +591,7 @@ def _synth_pieces(
     sampling: SamplingParams | None = None,
     stats: dict[str, int] | None = None,
     voices: list[VoiceAsset] | None = None,
+    kinds: list[str | None] | None = None,
     progress: Callable[[int, int], None] | None = None,
     background: bool = False,
 ) -> list[np.ndarray]:
@@ -380,11 +607,18 @@ def _synth_pieces(
         return []
     if voices is not None and len(voices) != len(sentences):
         raise ValueError("voices 与 sentences 数量不一致")
+    if kinds is not None and len(kinds) != len(sentences):
+        raise ValueError("kinds 与 sentences 数量不一致")
     job_voices = voices if voices is not None else [voice] * len(sentences)
     params = SamplingParams.coerce(sampling, base=SamplingParams.defaults())
     batch_size = max(1, settings.batch_size)
-    # 批内按字数排序：一批的耗时取决于批内最长的一条，长短混编会白等。
-    order = sorted(range(len(sentences)), key=lambda i: len(sentences[i]))
+    # 先按对白/旁白分组，再按字数排序；没有分类时等价于原来的纯长度排序。
+    def _order_key(i: int) -> tuple[int, int]:
+        kind = kinds[i] if kinds is not None else None
+        rank = 0 if kind == "dialogue" else 1 if kind == "narration" else 2
+        return rank, len(sentences[i])
+
+    order = sorted(range(len(sentences)), key=_order_key)
     pieces_by_index: dict[int, np.ndarray] = {}
     engine_ms = 0.0
     quality_ms = 0.0
@@ -437,6 +671,7 @@ def _synth_pieces(
                 speed,
                 sample_rate,
                 params,
+                retry_same_seed=len(group_jobs) > 1,
             )
             retries += used_retries
             quality_ms += (time.perf_counter() - t_qc) * 1000
@@ -457,6 +692,41 @@ def _synth_pieces(
     return [pieces_by_index[i] for i in range(len(sentences))]
 
 
+def _assemble_unit_parts(
+    unit: SpeechUnit,
+    part_pieces: list[np.ndarray],
+    sample_rate: int,
+    sentence_pause_ms: int,
+) -> tuple[np.ndarray, list[SegmentPartInfo]]:
+    """把一句话的各引擎片段拼成整句音频，并记录每个片段在句内的精确时间。"""
+    if len(part_pieces) != len(unit.parts):
+        raise ValueError("片段音频数量与 SpeechUnit.parts 不一致")
+    chunks: list[np.ndarray] = []
+    infos: list[SegmentPartInfo] = []
+    cursor_samples = 0
+    count = len(unit.parts)
+    for part_i, (part, raw_piece) in enumerate(zip(unit.parts, part_pieces)):
+        start_ms = int(round(cursor_samples * 1000 / sample_rate))
+        piece = np.asarray(raw_piece, dtype=np.float32)
+        chunks.append(piece)
+        cursor_samples += len(piece)
+        if part_i < count - 1:
+            gap = audio.silence(MARKUP_PART_PAUSE_MS / 1000.0, sample_rate)
+            chunks.append(gap)
+            cursor_samples += len(gap)
+        end_ms = int(round(cursor_samples * 1000 / sample_rate))
+        infos.append(
+            SegmentPartInfo(
+                text=part.text,
+                start_ms=start_ms,
+                duration_ms=max(0, end_ms - start_ms),
+                pause_after_ms=sentence_pause_ms if part_i == count - 1 else 0,
+                kind=part.kind,
+            )
+        )
+    return np.asarray(audio.concat(chunks), dtype=np.float32), infos
+
+
 def _segments_payload(segments: list[SegmentInfo]) -> list[dict]:
     return [
         {
@@ -465,6 +735,16 @@ def _segments_payload(segments: list[SegmentInfo]) -> list[dict]:
             "duration_ms": s.duration_ms,
             "pause_after_ms": s.pause_after_ms,
             "index": s.index,
+            "parts": [
+                {
+                    "text": p.text,
+                    "start_ms": p.start_ms,
+                    "duration_ms": p.duration_ms,
+                    "pause_after_ms": p.pause_after_ms,
+                    "kind": p.kind,
+                }
+                for p in s.parts
+            ],
         }
         for s in segments
     ]
@@ -476,6 +756,19 @@ def _segments_from_payload(raw: list | None) -> list[SegmentInfo]:
     out: list[SegmentInfo] = []
     try:
         for item in raw:
+            part_infos: list[SegmentPartInfo] = []
+            for p in item.get("parts") or []:
+                if not isinstance(p, dict):
+                    continue
+                part_infos.append(
+                    SegmentPartInfo(
+                        text=str(p.get("text", "")),
+                        start_ms=int(p.get("start_ms", 0)),
+                        duration_ms=int(p.get("duration_ms", 0)),
+                        pause_after_ms=int(p.get("pause_after_ms", 0)),
+                        kind=(str(p["kind"]) if p.get("kind") else None),
+                    )
+                )
             out.append(
                 SegmentInfo(
                     text=str(item.get("text", "")),
@@ -483,6 +776,7 @@ def _segments_from_payload(raw: list | None) -> list[SegmentInfo]:
                     duration_ms=int(item["duration_ms"]),
                     pause_after_ms=int(item.get("pause_after_ms", 0)),
                     index=int(item.get("index", -1)),
+                    parts=part_infos,
                 )
             )
     except (KeyError, TypeError, ValueError):
@@ -512,6 +806,8 @@ def _voice_config_for_engine(
             "attributes": voice.attributes.to_dict(),
             "engine": engine.name,
             "engine_version": engine.version,
+            "inline_markup_enabled": markup_config.enabled(engine.name),
+            "quote_dialogue": markup_config.quote_aware(engine.name),
             "speed": round(float(speed), 4),
             "sample_rate": int(sample_rate),
         },
@@ -538,7 +834,12 @@ def voice_cache_config(
     params = SamplingParams.coerce(sampling, base=SamplingParams.defaults())
     markup_info = None
     if text is not None:
-        units = _plan_units(text, auto_markup=auto_markup)
+        units = _plan_units(
+            text,
+            auto_markup=auto_markup,
+            use_markup=_uses_inline_markup(engine),
+            split_dialogue=_uses_quote_dialogue(engine),
+        )
         markup_info = _markup_signature(units)
     config = _voice_config_for_engine(
         voice, engine, speed, sample_rate, params, markup_info=markup_info
@@ -616,11 +917,13 @@ def _render(
     t_engine = time.perf_counter()
     try:
         part_texts: list[str] = []
+        part_kinds: list[str | None] = []
         styled_voices: dict[str | None, VoiceAsset] = {None: voice}
         part_voices: list[VoiceAsset] = []
         for unit in units:
             for part in unit.parts:
                 part_texts.append(part.text)
+                part_kinds.append(part.kind)
                 styled = styled_voices.get(part.emotion)
                 if styled is None:
                     styled = _voice_with_emotion(voice, part.emotion)
@@ -635,6 +938,7 @@ def _render(
             sampling=params,
             stats=timing,
             voices=part_voices,
+            kinds=part_kinds,
         )
     except quality.QualityError as exc:
         try:
@@ -662,15 +966,17 @@ def _render(
     piece_index = 0
     for i, unit in enumerate(units):
         sentence = unit.text
-        unit_pieces: list[np.ndarray] = []
-        for part_i, _part in enumerate(unit.parts):
-            if part_i:
-                unit_pieces.append(audio.silence(MARKUP_PART_PAUSE_MS / 1000.0, sample_rate))
-            unit_pieces.append(np.asarray(pieces[piece_index], dtype=np.float32))
-            piece_index += 1
-        piece = np.asarray(audio.concat(unit_pieces), dtype=np.float32)
-        dur_ms = int(round(len(piece) / sample_rate * 1000))
+        n_parts = len(unit.parts)
+        unit_part_pieces = [
+            np.asarray(pieces[piece_index + offset], dtype=np.float32)
+            for offset in range(n_parts)
+        ]
+        piece_index += n_parts
         pause = segment.pause_after_ms(sentence, pause_cfg)
+        piece, part_infos = _assemble_unit_parts(
+            unit, unit_part_pieces, sample_rate, pause
+        )
+        dur_ms = int(round(len(piece) / sample_rate * 1000))
         infos.append(
             SegmentInfo(
                 text=sentence,
@@ -678,6 +984,7 @@ def _render(
                 duration_ms=dur_ms,
                 pause_after_ms=pause,
                 index=i,
+                parts=part_infos,
             )
         )
         chunks.append(piece)
@@ -735,9 +1042,14 @@ def synthesize(
     auto_markup: bool = True,
 ) -> SynthResult:
     t_frontend = time.perf_counter()
-    units = _plan_units(text, auto_markup=auto_markup)
-    timing = {"frontend_ms": int(round((time.perf_counter() - t_frontend) * 1000))}
     engine = _engine_for(voice, engine_name)
+    units = _plan_units(
+        text,
+        auto_markup=auto_markup,
+        use_markup=_uses_inline_markup(engine),
+        split_dialogue=_uses_quote_dialogue(engine),
+    )
+    timing = {"frontend_ms": int(round((time.perf_counter() - t_frontend) * 1000))}
     params = SamplingParams.coerce(sampling, base=SamplingParams.defaults())
     return _render(
         units,
@@ -780,15 +1092,21 @@ def synthesize_sentences(
     if not prepared:
         raise ValueError("文本为空")
 
+    engine = _engine_for(voice, engine_name)
+    use_markup = _uses_inline_markup(engine)
+    quote_dialogue = _uses_quote_dialogue(engine)
     texts = [text for _, text in prepared]
-    if auto_markup:
+    if auto_markup and use_markup:
         # 传入的是完整句子列表，前后句就是上下文；不重新分句。
         texts, _analyses = markup.annotate_sentences(texts, auto=True)
-    units = _units_from_marked_sentences(texts)
+    units = _units_from_marked_sentences(
+        texts,
+        split_markup=use_markup,
+        split_dialogue=quote_dialogue,
+    )
     if not units:
         raise ValueError("文本为空")
     timing = {"frontend_ms": int(round((time.perf_counter() - t_frontend) * 1000))}
-    engine = _engine_for(voice, engine_name)
     params = SamplingParams.coerce(sampling, base=SamplingParams.defaults())
     cache_text = "\n".join(
         (raw or "").strip() for raw in sentences or [] if (raw or "").strip()
@@ -835,6 +1153,34 @@ def _prepared_sentences(sentences: list[str]) -> list[tuple[int, str]]:
     return prepared
 
 
+def _annotate_flat_sentences(
+    flat: list[str], context_breaks: Iterable[int] | None = None
+) -> list[str]:
+    """按上下文分段做自动标记；默认整段一个上下文。
+
+    多本书合池合成时，书与书之间不能互相作为上下文（上一句/下一句），
+    因此调用方可以传入 flat 中的断点下标，每本书单独跑自动标记。
+    """
+    if not flat:
+        return []
+    breaks = {0, len(flat)}
+    for raw in context_breaks or []:
+        try:
+            index = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if 0 < index < len(flat):
+            breaks.add(index)
+    order = sorted(breaks)
+    marked = list(flat)
+    for start, end in zip(order, order[1:]):
+        if end <= start:
+            continue
+        segment, _analyses = markup.annotate_sentences(flat[start:end], auto=True)
+        marked[start:end] = segment
+    return marked
+
+
 def synthesize_groups(
     groups: list[list[str]],
     voice: VoiceAsset,
@@ -845,6 +1191,7 @@ def synthesize_groups(
     sampling: SamplingParams | dict | None = None,
     auto_markup: bool = True,
     progress: Callable[[int, int], None] | None = None,
+    context_breaks: Iterable[int] | None = None,
 ) -> list[SynthResult]:
     """一次批量合成多个独立句组，返回与 groups 一一对应的结果。
 
@@ -895,16 +1242,23 @@ def synthesize_groups(
     flat = [text for _group_index, _original_index, text in flat_meta]
     if not flat:
         raise ValueError("文本为空")
-    if auto_markup:
+    engine = _engine_for(voice, engine_name)
+    use_markup = _uses_inline_markup(engine)
+    quote_dialogue = _uses_quote_dialogue(engine)
+    if auto_markup and use_markup:
         # 跨块同一池子分析，让上一块末句也能成为下一块首句的上下文。
-        marked_flat, _analyses = markup.annotate_sentences(flat, auto=True)
+        marked_flat = _annotate_flat_sentences(flat, context_breaks)
     else:
         marked_flat = flat
 
     group_units: list[list[tuple[int, SpeechUnit]]] = [[] for _ in groups]
     flat_units: list[SpeechUnit] = []
     for (group_index, original_index, _text), marked_text in zip(flat_meta, marked_flat):
-        unit = _unit_from_marked_sentence(marked_text)
+        unit = _unit_from_marked_sentence(
+            marked_text,
+            split_markup=use_markup,
+            split_dialogue=quote_dialogue,
+        )
         if unit is None:
             continue
         group_units[group_index].append((original_index, unit))
@@ -914,16 +1268,17 @@ def synthesize_groups(
 
     params = SamplingParams.coerce(sampling, base=SamplingParams.defaults())
     pause_cfg = pause_service.current()
-    engine = _engine_for(voice, engine_name)
     frontend_ms = int(round((time.perf_counter() - started) * 1000))
 
     t_engine = time.perf_counter()
     part_texts: list[str] = []
+    part_kinds: list[str | None] = []
     part_voices: list[VoiceAsset] = []
     styled_voices: dict[str | None, VoiceAsset] = {None: voice}
     for unit in flat_units:
         for part in unit.parts:
             part_texts.append(part.text)
+            part_kinds.append(part.kind)
             styled = styled_voices.get(part.emotion)
             if styled is None:
                 styled = _voice_with_emotion(voice, part.emotion)
@@ -937,6 +1292,7 @@ def synthesize_groups(
         sample_rate,
         sampling=params,
         voices=part_voices,
+        kinds=part_kinds,
         progress=progress,
         background=True,
     )
@@ -950,16 +1306,18 @@ def synthesize_groups(
         infos: list[SegmentInfo] = []
         cursor_ms = 0
         for orig_i, unit in units_in_group:
-            unit_pieces: list[np.ndarray] = []
-            for part_i, _part in enumerate(unit.parts):
-                if part_i:
-                    unit_pieces.append(audio.silence(MARKUP_PART_PAUSE_MS / 1000.0, sample_rate))
-                unit_pieces.append(np.asarray(pieces[piece_index], dtype=np.float32))
-                piece_index += 1
-            piece = np.asarray(audio.concat(unit_pieces), dtype=np.float32)
+            n_parts = len(unit.parts)
+            unit_part_pieces = [
+                np.asarray(pieces[piece_index + offset], dtype=np.float32)
+                for offset in range(n_parts)
+            ]
+            piece_index += n_parts
             text = unit.text
-            dur_ms = int(round(len(piece) / sample_rate * 1000))
             pause = segment.pause_after_ms(text, pause_cfg)
+            piece, part_infos = _assemble_unit_parts(
+                unit, unit_part_pieces, sample_rate, pause
+            )
+            dur_ms = int(round(len(piece) / sample_rate * 1000))
             infos.append(
                 SegmentInfo(
                     text=text,
@@ -967,6 +1325,7 @@ def synthesize_groups(
                     duration_ms=dur_ms,
                     pause_after_ms=pause,
                     index=orig_i,
+                    parts=part_infos,
                 )
             )
             chunks.append(piece)
@@ -1025,9 +1384,13 @@ def synthesize_groups_streaming(
     on_group: Callable[[int, SynthResult], None] | None = None,
     on_stats: Callable[[int, int, int, int], None] | None = None,
     on_batches: Callable[[int, int], None] | None = None,
+    on_units: Callable[[list[tuple[int, int, int, int]]], None] | None = None,
+    on_batch_groups: Callable[[list[int]], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
     partial_dir: str | Path | None = None,
+    partial_dirs: list[str | Path | None] | None = None,
     group_keys: list[tuple[int, int]] | None = None,
+    context_breaks: Iterable[int] | None = None,
 ) -> dict:
     """任务级按长度排序的流式合成：块完成一个就回调一个。
 
@@ -1051,15 +1414,23 @@ def synthesize_groups_streaming(
     flat = [text for _group_index, _original_index, text in flat_meta]
     if not flat:
         raise ValueError("文本为空")
-    if auto_markup:
-        marked_flat, _analyses = markup.annotate_sentences(flat, auto=True)
+    engine = _engine_for(voice, engine_name)
+    use_markup = _uses_inline_markup(engine)
+    quote_dialogue = _uses_quote_dialogue(engine)
+    effective_auto_markup = bool(auto_markup and use_markup)
+    if effective_auto_markup:
+        marked_flat = _annotate_flat_sentences(flat, context_breaks)
     else:
         marked_flat = flat
 
     group_units: list[list[tuple[int, SpeechUnit]]] = [[] for _ in groups]
     flat_units: list[SpeechUnit] = []
     for (group_index, original_index, _text), marked_text in zip(flat_meta, marked_flat):
-        unit = _unit_from_marked_sentence(marked_text)
+        unit = _unit_from_marked_sentence(
+            marked_text,
+            split_markup=use_markup,
+            split_dialogue=quote_dialogue,
+        )
         if unit is None:
             continue
         group_units[group_index].append((original_index, unit))
@@ -1069,15 +1440,21 @@ def synthesize_groups_streaming(
 
     params = SamplingParams.coerce(sampling, base=SamplingParams.defaults())
     pause_cfg = pause_service.current()
-    engine = _engine_for(voice, engine_name)
     frontend_ms = int(round((time.perf_counter() - started) * 1000))
     total_chars = sum(len(unit.text) for unit in flat_units) or 1
+    if partial_dirs is not None and len(partial_dirs) == len(groups):
+        resolved_partial_dirs: list[Path | None] = [
+            Path(item) if item is not None else None for item in partial_dirs
+        ]
+    else:
+        resolved_partial_dirs = [Path(partial_dir) if partial_dir is not None else None] * len(
+            groups
+        )
     persistent = (
-        partial_dir is not None
-        and group_keys is not None
+        group_keys is not None
         and len(group_keys) == len(groups)
+        and all(item is not None for item in resolved_partial_dirs)
     )
-    partial_root = Path(partial_dir) if persistent else None
     config_key = ""
     config_sig: dict[str, Any] = {}
     group_hashes: list[str] = []
@@ -1095,7 +1472,9 @@ def synthesize_groups_streaming(
             "speed": round(float(speed), 4),
             "sample_rate": int(sample_rate),
             "sampling": params.canonical(),
-            "auto_markup": bool(auto_markup),
+            "auto_markup": effective_auto_markup,
+            "inline_markup": bool(use_markup),
+            "quote_dialogue": bool(quote_dialogue),
             "markup_version": markup.MARKUP_VERSION,
             "pipeline_version": CACHE_PIPELINE_VERSION,
         }
@@ -1111,6 +1490,7 @@ def synthesize_groups_streaming(
 
     # 把每个块拆成引擎最小合成片段，记录 片段 -> 块 的归属和块内顺序。
     part_texts: list[str] = []
+    part_kinds: list[str | None] = []
     part_voices: list[VoiceAsset] = []
     part_groups: list[int] = []
     part_idents: list[tuple[int, int]] = []
@@ -1136,6 +1516,7 @@ def synthesize_groups_streaming(
                     styled_voices[part.emotion] = styled
                 part_index = len(part_texts)
                 part_texts.append(part.text)
+                part_kinds.append(part.kind)
                 part_voices.append(styled)
                 part_groups.append(group_index)
                 part_idents.append((orig_i, part_i))
@@ -1156,6 +1537,19 @@ def synthesize_groups_streaming(
     done_chars = 0
     window_synth_ms = 0.0
     window_audio_ms = 0.0
+    # 每个原句（unit）已合成片段累计的音频时长与引擎耗时，用于按书/块
+    # 精确上报进度（单位：毫秒；乱序到达的片段在这里归并）。
+    unit_audio_ms: dict[int, float] = {}
+    unit_engine_ms: dict[int, float] = {}
+    cached_unit_events: list[tuple[int, int, int, int]] = []
+
+    def _report_units(events: list[tuple[int, int, int, int]]) -> None:
+        if on_units is None or not events:
+            return
+        try:
+            on_units(events)
+        except Exception:  # noqa: BLE001
+            logger.debug("synth unit stats callback failed", exc_info=True)
 
     def _emit_group(group_index: int) -> None:
         t_assemble = time.perf_counter()
@@ -1165,10 +1559,8 @@ def synthesize_groups_streaming(
         infos: list[SegmentInfo] = []
         cursor_ms = 0
         for orig_i, unit in units:
-            unit_pieces: list[np.ndarray] = []
-            for part_i, _part in enumerate(unit.parts):
-                if part_i:
-                    unit_pieces.append(audio.silence(MARKUP_PART_PAUSE_MS / 1000.0, sample_rate))
+            unit_part_pieces: list[np.ndarray] = []
+            for _part in unit.parts:
                 part_id = group_part_ids[group_index].pop(0)
                 meta = part_meta[part_id]
                 part_meta[part_id] = None
@@ -1179,11 +1571,13 @@ def synthesize_groups_streaming(
                     piece_audio = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32767.0
                 else:
                     piece_audio = np.zeros(0, dtype=np.float32)
-                unit_pieces.append(piece_audio)
-            piece = np.asarray(audio.concat(unit_pieces), dtype=np.float32)
+                unit_part_pieces.append(piece_audio)
             text = unit.text
-            dur_ms = int(round(len(piece) / sample_rate * 1000))
             pause = segment.pause_after_ms(text, pause_cfg)
+            piece, part_infos = _assemble_unit_parts(
+                unit, unit_part_pieces, sample_rate, pause
+            )
+            dur_ms = int(round(len(piece) / sample_rate * 1000))
             infos.append(
                 SegmentInfo(
                     text=text,
@@ -1191,6 +1585,7 @@ def synthesize_groups_streaming(
                     duration_ms=dur_ms,
                     pause_after_ms=pause,
                     index=orig_i,
+                    parts=part_infos,
                 )
             )
             chunks.append(piece)
@@ -1231,10 +1626,13 @@ def synthesize_groups_streaming(
 
     # 续跑：校验 hash/配置后复用上一次任务写到中间文件的片段，跳过已合成部分。
     cached_parts = 0
-    if persistent and partial_root is not None and group_keys is not None:
+    if persistent and group_keys is not None:
         for group_index, part_ids in enumerate(group_part_ids):
             chapter, chunk = group_keys[group_index]
-            path = partials.part_path(partial_root, chapter, chunk)
+            directory = resolved_partial_dirs[group_index]
+            if directory is None:
+                continue
+            path = partials.part_path(directory, chapter, chunk)
             if not path.exists():
                 continue
             handle, available = partials.open_for_resume(
@@ -1254,10 +1652,19 @@ def synthesize_groups_streaming(
                 if unit_remaining[unit_id] <= 0:
                     done_sentences += 1
                     done_chars += unit_chars[unit_id]
+                    cached_unit_events.append(
+                        (group_index, int(unit_chars[unit_id]), 0, 0)
+                    )
 
     # 排序/分批始终按本任务的全部片段进行，这样“合成块”就是按长度排序后的
     # 第 1 批(32 条)、第 2 批……；复用的中间片段仍占它原来的序号，不改变分批。
-    order = sorted(range(total_parts), key=lambda i: len(part_texts[i]))
+    def _part_order_key(i: int) -> tuple[int, int]:
+        kind = part_kinds[i]
+        rank = 0 if kind == "dialogue" else 1 if kind == "narration" else 2
+        return rank, len(part_texts[i])
+
+    order = sorted(range(total_parts), key=_part_order_key)
+    _report_units(cached_unit_events)
 
     # 空块（没有可合成片段）和复用后已经齐全的块直接产出，避免永远等不到。
     for group_index, remaining in enumerate(group_remaining):
@@ -1291,6 +1698,18 @@ def synthesize_groups_streaming(
             stopped = True
             break
         slot = order[start : start + batch_size]
+        if on_batch_groups is not None:
+            try:
+                batch_groups: list[int] = []
+                seen_groups: set[int] = set()
+                for i in slot:
+                    group_index = part_groups[i]
+                    if group_index not in seen_groups:
+                        seen_groups.add(group_index)
+                        batch_groups.append(group_index)
+                on_batch_groups(batch_groups)
+            except Exception:  # noqa: BLE001
+                logger.debug("synth batch groups callback failed", exc_info=True)
         missing = [i for i in slot if not part_ready[i]]
         if missing:
             while interactive_pending():
@@ -1328,6 +1747,7 @@ def synthesize_groups_streaming(
                     speed,
                     sample_rate,
                     params,
+                    retry_same_seed=len(missing) > 1,
                 )
                 checked.append(checked_piece)
             durations_ms = [
@@ -1336,17 +1756,20 @@ def synthesize_groups_streaming(
             total_batch_audio_ms = sum(durations_ms) or 1.0
             window_synth_ms += batch_engine_ms
             window_audio_ms += sum(durations_ms)
+            batch_unit_events: list[tuple[int, int, int, int]] = []
             for i, piece, dur_ms in zip(missing, checked, durations_ms):
                 group_index = part_groups[i]
-                group_engine_ms[group_index] += (
-                    batch_engine_ms * dur_ms / total_batch_audio_ms
-                )
+                engine_share_ms = batch_engine_ms * dur_ms / total_batch_audio_ms
+                group_engine_ms[group_index] += engine_share_ms
                 handle = chunk_files.get(group_index)
                 if handle is None:
-                    if persistent and partial_root is not None and group_keys is not None:
+                    if persistent and group_keys is not None:
                         chapter, chunk = group_keys[group_index]
+                        directory = resolved_partial_dirs[group_index]
+                        if directory is None:
+                            raise RuntimeError("缺少块中间文件目录")
                         handle, _existing = partials.open_for_resume(
-                            partials.part_path(partial_root, chapter, chunk),
+                            partials.part_path(directory, chapter, chunk),
                             group_hashes[group_index],
                             config_key,
                             config_sig,
@@ -1362,13 +1785,26 @@ def synthesize_groups_streaming(
                 )
                 part_ready[i] = True
                 unit_id = part_units[i]
+                unit_audio_ms[unit_id] = unit_audio_ms.get(unit_id, 0.0) + dur_ms
+                unit_engine_ms[unit_id] = (
+                    unit_engine_ms.get(unit_id, 0.0) + engine_share_ms
+                )
                 unit_remaining[unit_id] -= 1
                 if unit_remaining[unit_id] <= 0:
                     done_sentences += 1
                     done_chars += unit_chars[unit_id]
+                    batch_unit_events.append(
+                        (
+                            group_index,
+                            int(unit_chars[unit_id]),
+                            int(round(unit_audio_ms.pop(unit_id, 0.0))),
+                            int(round(unit_engine_ms.pop(unit_id, 0.0))),
+                        )
+                    )
                 group_remaining[group_index] -= 1
                 if group_remaining[group_index] <= 0:
                     _emit_group(group_index)
+            _report_units(batch_unit_events)
             if on_stats is not None:
                 try:
                     on_stats(

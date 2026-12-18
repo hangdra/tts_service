@@ -220,3 +220,194 @@ def test_auto_markup_does_not_change_pure_narration() -> None:
     result = synth.synthesize("他推开门，雨还在下。", voice, use_cache=False, auto_markup=True)
     assert [seg.text for seg in result.segments]
     assert result.markup == {}
+
+
+def test_quoted_term_is_not_treated_as_dialogue_or_split(monkeypatch) -> None:
+    sentence = (
+        "原来龙入海为“南天三奇”之首，另二奇姬落红、莫细雨早年丧于萧千绝之手，"
+        "他今日一死，“南天三奇”自此除名了。"
+    )
+    result = markup.annotate_inline_markup(sentence)
+    assert result.annotated_text == sentence
+    assert result.tags == []
+    assert result.sentences[0].kind == "narration"
+    assert result.sentences[0].dialogues == []
+
+    engine = _SpyEngine()
+    voice = VoiceAsset(
+        voice_id="v_quoted_term",
+        name="引用专名测试",
+        source="preset",
+        engine_hint="mock",
+    )
+    monkeypatch.setattr(synth, "_engine_for", lambda _voice, _name: engine)
+    synth_result = synth.synthesize(
+        sentence, voice, use_cache=False, auto_markup=True
+    )
+    assert len(synth_result.segments) == 1
+    assert engine.jobs == [(sentence, "", "")]
+
+
+def test_quoted_dialogue_is_sent_as_one_complete_span() -> None:
+    parsed = markup.parse_inline_markup("他怒吼道：“[angry] 滚出去！”说完转身就走。")
+    assert [(part.text, part.emotion) for part in parsed.parts] == [
+        ("他怒吼道：", None),
+        ("“ 滚出去！”", "angry"),
+        ("说完转身就走。", None),
+    ]
+    unit = synth._unit_from_marked_sentence("他怒吼道：“[angry] 滚出去！”说完转身就走。")
+    assert unit is not None
+    assert unit.text == "".join(part.text for part in unit.parts)
+    assert all(
+        not ("“" in part.text and "”" not in part.text)
+        and not ("”" in part.text and "“" not in part.text)
+        for part in unit.parts
+    )
+
+
+def test_mid_quote_tag_keeps_text_and_no_punctuation_only_part() -> None:
+    unit = synth._unit_from_marked_sentence("“前面[angry] 后面”他转身。")
+    assert unit is not None
+    assert unit.text == "".join(part.text for part in unit.parts)
+    assert all(synth._has_speakable(part.text) for part in unit.parts)
+    assert [part.emotion for part in unit.parts] == [None, "angry", None]
+
+
+def test_disabled_engine_skips_tone_processing_but_strips_tags(monkeypatch) -> None:
+    engine = _SpyEngine()
+    voice = VoiceAsset(
+        voice_id="v_no_instruct",
+        name="无 instruct 引擎",
+        source="preset",
+        engine_hint="mock",
+    )
+    monkeypatch.setattr(synth, "_engine_for", lambda _voice, _name: engine)
+    monkeypatch.setattr(synth.markup_config, "enabled", lambda _name: False)
+
+    result = synth.synthesize(
+        "他怒吼道：“[angry] 滚出去！”",
+        voice,
+        use_cache=False,
+        auto_markup=True,
+    )
+    assert len(result.segments) == 1
+    assert result.markup == {}
+    assert sorted(engine.jobs) == sorted(
+        [("他怒吼道：", "", ""), ("“ 滚出去！”", "", "")]
+    )
+    assert [(part.text, part.kind) for part in result.segments[0].parts] == [
+        ("他怒吼道：", "narration"),
+        ("“ 滚出去！”", "dialogue"),
+    ]
+
+    plain = synth.voice_cache_config(
+        voice, engine_name="mock", text="他怒吼道：“[angry] 滚出去！”", auto_markup=False
+    )
+    assert plain["extra"].get("inline_markup") is None
+
+
+def test_groups_and_streaming_skip_tone_processing_when_disabled(monkeypatch) -> None:
+    engine = _SpyEngine()
+    voice = VoiceAsset(
+        voice_id="v_groups_no_instruct",
+        name="批量无 instruct 引擎",
+        source="preset",
+        engine_hint="mock",
+    )
+    monkeypatch.setattr(synth, "_engine_for", lambda _voice, _name: engine)
+    monkeypatch.setattr(synth.markup_config, "enabled", lambda _name: False)
+    groups = [["他怒吼道：“[angry] 滚出去！”"]]
+
+    results = synth.synthesize_groups(
+        groups, voice, use_cache=False, auto_markup=True
+    )
+    assert results[0].segments[0].text == "他怒吼道：“ 滚出去！”"
+    expected = sorted([("他怒吼道：", "", ""), ("“ 滚出去！”", "", "")])
+    assert sorted(engine.jobs) == expected
+
+    engine.jobs.clear()
+    streamed = synth.synthesize_groups_streaming(
+        groups, voice, auto_markup=True
+    )
+    assert streamed["groups"] == 1
+    assert streamed["parts"] == 2
+    assert sorted(engine.jobs) == expected
+
+
+def test_default_qwen3tts_config_skips_markup(monkeypatch) -> None:
+    from novel_tts.services import markup_config
+
+    assert markup_config.enabled("qwen3tts") is False
+    engine = _SpyEngine()
+    engine.name = "qwen3tts"
+    voice = VoiceAsset(
+        voice_id="v_qwen_no_instruct",
+        name="qwen3tts 默认关闭",
+        source="preset",
+        engine_hint="qwen3tts",
+    )
+    monkeypatch.setattr(synth, "_engine_for", lambda _voice, _name: engine)
+    result = synth.synthesize(
+        "他怒吼道：“[angry] 滚出去！”",
+        voice,
+        use_cache=False,
+        auto_markup=True,
+    )
+    assert len(result.segments) == 1
+    assert sorted(engine.jobs) == sorted(
+        [("他怒吼道：", "", ""), ("“ 滚出去！”", "", "")]
+    )
+
+
+def test_dialogue_parts_do_not_split_quoted_terms() -> None:
+    text = (
+        "原来龙入海为“南天三奇”之首，另二奇姬落红、莫细雨早年丧于萧千绝之手，"
+        "他今日一死，“南天三奇”自此除名了。"
+    )
+    parts = markup.split_dialogue_parts(text)
+    assert [part.kind for part in parts] == ["narration"]
+    assert "".join(part.text for part in parts) == text
+
+
+def test_dialogue_parts_keep_quotes_whole_and_mark_kinds() -> None:
+    text = (
+        "龙入海呆了呆，暗道：“虽不知此人身份，但他有此将才，今日若不死，势必后患无穷！”"
+        "奋力一挣，却听身后风声响动，一人喃喃念道：“细雨初歇，云收雾散，今生今世，再不相见。”"
+        "语声渐微，终于寂然。"
+    )
+    parts = markup.split_dialogue_parts(text)
+    assert [part.kind for part in parts] == [
+        "narration",
+        "dialogue",
+        "narration",
+        "dialogue",
+        "narration",
+    ]
+    assert "".join(part.text for part in parts) == text
+    assert parts[1].text.startswith("“") and parts[1].text.endswith("！”")
+    assert parts[3].text.startswith("“") and parts[3].text.endswith("。”")
+
+
+def test_quote_aware_off_keeps_old_whole_sentence(monkeypatch) -> None:
+    engine = _SpyEngine()
+    voice = VoiceAsset(
+        voice_id="v_no_quote_aware",
+        name="不支持对白识别",
+        source="preset",
+        engine_hint="mock",
+    )
+    monkeypatch.setattr(synth, "_engine_for", lambda _voice, _name: engine)
+    monkeypatch.setattr(synth.markup_config, "enabled", lambda _name: False)
+    monkeypatch.setattr(synth.markup_config, "quote_aware", lambda _name: False)
+
+    result = synth.synthesize(
+        "他怒吼道：“[angry] 滚出去！”",
+        voice,
+        use_cache=False,
+        auto_markup=True,
+    )
+    assert len(result.segments) == 1
+    assert [part.text for part in result.segments[0].parts] == [
+        "他怒吼道：“ 滚出去！”"
+    ]
+    assert engine.jobs == [("他怒吼道：“ 滚出去！”", "", "")]

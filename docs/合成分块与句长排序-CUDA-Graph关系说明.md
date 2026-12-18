@@ -16,6 +16,7 @@
 当前流程**不是按句长阈值分块**。准确描述是：
 
 > 先把整个任务拆成最小合成片段，按**字符长度升序**排序，再每 `batch_size`（默认 32）条切一个合成批。
+> 单书任务的范围是整本书；`/batch` 多书批量任务会把所有所选书的片段放在同一个句池里全局排序切批（不是逐本串行）。
 
 因此：
 
@@ -69,7 +70,7 @@
 - 因此默认配置下输出块只可能是 1～10 句，不会出现 32 句或 14 句的输出块。
 - 只有把 `NOVEL_TTS_READER_CHUNK_SENTENCES` 设成 32 时，章节最后一块才可能出现 14 句。
 
-参考：[library.py](../src/novel_tts/services/library.py) 中 `_run_job()` 输出块窗口构造与 `_chunk_sentences_default()`。
+参考：[library.py](../src/novel_tts/services/library.py) 中 `_run_contexts()` 输出块窗口构造与 `_chunk_sentences_default()`。
 
 ### 3.2 最小合成片段：排序列表里的“句子”
 
@@ -104,7 +105,7 @@
 - 因此准确说法是“**按长度排序后按固定条数切批**”，而不是“按长短分块”。
 - 排序结果中相邻片段长度接近，可以降低批内 padding 与批内最长片段带来的等待。
 - 因为升序排列，最后一个尾批拥有全局最长的若干片段，可能条数最少但单条耗时最长。
-- 任务级排序是默认行为；`NOVEL_TTS_READER_WINDOW_CHARS` 设为正数时只按字符窗口排序，否则整个任务一个窗口。
+- 任务级排序是默认行为；`NOVEL_TTS_READER_WINDOW_CHARS` 设为正数时只按字符窗口排序，否则整个任务一个窗口。多书批量任务时“整个任务”指全部所选电子书的合集，窗口内跨书交错排序。
 - 已复用的中间片段仍占据它原来的批次槽位，所以一批的槽位数可能是 32，但本次实际需要合成为缺失片段，可能只有 14 条。
 
 参考：[synth.py](../src/novel_tts/services/synth.py) 中 `synthesize_groups_streaming()` 排序与切批循环。
@@ -211,7 +212,7 @@ voices/<variant>/partial/<章号>-<块号>.part
 
 | 文件 | 关键位置 | 作用 |
 |---|---|---|
-| `src/novel_tts/services/library.py` | `_chunk_sentences_default()`、`_run_job()` | 输出块 10 句划分、任务窗口与合池调用 |
+| `src/novel_tts/services/library.py` | `_chunk_sentences_default()`、`_run_contexts()` | 输出块 10 句划分、多书/单书任务窗口与合池调用 |
 | `src/novel_tts/services/synth.py` | `_prepared_sentences()`、`_unit_from_marked_sentence()`、`synthesize_groups_streaming()` | 句子归一化、片段拆分、按字符长度排序、按 `batch_size` 切批 |
 | `src/novel_tts/engines/qwen3tts.py` | `synthesize_batch()`、`_run_chunked_batches()` | 引擎批处理、图路径批补齐、模板/tokenize 调用入口 |
 | `src/novel_tts/engines/qwen3tts_graph.py` | `_stable_bucket()`、`GraphTalker.generate()` | CUDA Graph 捕获、静态 KV cache 与逐帧解码 |

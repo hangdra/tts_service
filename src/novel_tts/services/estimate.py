@@ -320,6 +320,12 @@ def _chars_from_segments(manifest: dict[str, Any]) -> int:
 
 
 def _sentences_from_manifest(manifest: dict[str, Any]) -> int:
+    try:
+        count = int(manifest.get("count") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    if count > 0:
+        return count
     segments = manifest.get("segments") or []
     if segments:
         return len(segments)

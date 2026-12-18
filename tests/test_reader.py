@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from novel_tts.platform import audio, paths
-from novel_tts.services import identity
+from novel_tts.services import identity, library
 
 BOOK_ID = "bk_pytest_reader"
 
@@ -219,6 +219,138 @@ def test_reregister_changes_invalidate_old_chunks(client: TestClient) -> None:
     assert status["chapters"][0]["ready"] is False
     assert status["chapters"][0]["chunks_done"] == 0
     assert status["chapters"][0]["sentences"] == 2
+
+
+def test_same_content_new_book_id_reuses_corpus_dir(client: TestClient) -> None:
+    first_id = "bk_pytest_alias_one"
+    second_id = "bk_pytest_alias_two"
+    for book_id in (first_id, second_id):
+        client.delete(f"/api/v1/reader/books/{book_id}")
+    payload = {
+        "name": "pytest 别名测试",
+        "total": 1,
+        "chapters": [
+            {"index": 0, "title": "第一章", "sentences": ["原文第一句。", "原文第二句。"]}
+        ],
+    }
+    try:
+        first = client.put(f"/api/v1/reader/books/{first_id}", json=payload).json()
+        second = client.put(f"/api/v1/reader/books/{second_id}", json=payload).json()
+        # 外部换一个 book_id 登记同一内容：复用同一语料目录，不新建第二份语料。
+        assert first["storage_dir"] == second["storage_dir"]
+        assert first["md5"] == second["md5"]
+        found = client.get(f"/api/v1/reader/by-md5/{first['md5']}").json()
+        assert {row["book_id"] for row in found["books"]} == {first_id, second_id}
+    finally:
+        for book_id in (first_id, second_id):
+            client.delete(f"/api/v1/reader/books/{book_id}")
+
+
+@needs_ffmpeg
+def test_manifest_keeps_raw_text_and_normalized_n_text(
+    client: TestClient, voice_id: str
+) -> None:
+    book_id = "bk_pytest_norm_text"
+    client.delete(f"/api/v1/reader/books/{book_id}")
+    raw = "中国，1967年。"
+    try:
+        client.put(
+            f"/api/v1/reader/books/{book_id}",
+            json={
+                "name": "pytest 归一化",
+                "total": 1,
+                "chapters": [
+                    {"index": 0, "title": "第一章", "sentences": [raw]}
+                ],
+            },
+        )
+        resp = client.post(
+            f"/api/v1/reader/books/{book_id}/job",
+            json={"voice_id": voice_id, "engine": "mock"},
+        )
+        assert resp.status_code == 200, resp.text
+        status: dict = {}
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            status = client.get(f"/api/v1/reader/books/{book_id}/status").json()
+            job = status.get("job") or {}
+            if job.get("status") not in {"running", "queued"}:
+                break
+            time.sleep(0.15)
+        assert status.get("chapters", [{}])[0].get("ready") is True
+        manifest = client.get(
+            f"/api/v1/reader/books/{book_id}/chapters/0/chunks/0/manifest"
+        ).json()
+        seg = manifest["segments"][0]
+        # 新格式 segments[] 对应实际送引擎的片段；原句另存 sentence_text。
+        assert manifest["segment_version"] == 2
+        assert seg["text"] == "中国，一千九百六十七年。"
+        assert seg["n_text"] == "中国，一千九百六十七年。"
+        assert seg["sentence_text"] == raw
+        assert seg["part_index"] == 0 and seg["part_count"] == 1
+        assert seg["kind"] == "narration"
+        assert seg["md5"] == identity.sentence_md5(raw)
+    finally:
+        client.delete(f"/api/v1/reader/books/{book_id}")
+
+
+@needs_ffmpeg
+def test_manifest_segments_follow_engine_parts(
+    client: TestClient, voice_id: str, monkeypatch
+) -> None:
+    from novel_tts.services import synth
+
+    # 让 mock 引擎走“不支持内联标记”的分支，从而验证无标签时的对白/旁白切分。
+    monkeypatch.setattr(synth, "_uses_inline_markup", lambda _engine: False)
+    book_id = "bk_pytest_engine_parts"
+    raw = "他怒吼道：“滚出去！”"
+    client.delete(f"/api/v1/reader/books/{book_id}")
+    try:
+        resp = client.put(
+            f"/api/v1/reader/books/{book_id}",
+            json={
+                "name": "pytest 引擎片段",
+                "total": 1,
+                "chapters": [
+                    {"index": 0, "title": "第一章", "sentences": [raw]}
+                ],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        resp = client.post(
+            f"/api/v1/reader/books/{book_id}/job",
+            json={"voice_id": voice_id, "engine": "mock"},
+        )
+        assert resp.status_code == 200, resp.text
+        deadline = time.time() + 30
+        status: dict = {}
+        while time.time() < deadline:
+            status = client.get(f"/api/v1/reader/books/{book_id}/status").json()
+            job = status.get("job") or {}
+            if job.get("status") not in {"running", "queued"}:
+                break
+            time.sleep(0.15)
+        assert status.get("chapters", [{}])[0].get("ready") is True
+        manifest = client.get(
+            f"/api/v1/reader/books/{book_id}/chapters/0/chunks/0/manifest"
+        ).json()
+        assert manifest["segment_version"] == 2
+        assert manifest["count"] == 1
+        assert manifest["segment_count"] == 2
+        segs = manifest["segments"]
+        assert [seg["text"] for seg in segs] == ["他怒吼道：", "“滚出去！”"]
+        assert [seg["part_index"] for seg in segs] == [0, 1]
+        assert [seg["index"] for seg in segs] == [0, 0]
+        assert all(seg["sentence_text"] == raw for seg in segs)
+        assert all(seg["md5"] == identity.sentence_md5(raw) for seg in segs)
+        assert segs[0]["pause_after_ms"] == 0
+        assert segs[1]["pause_after_ms"] > 0
+        assert (
+            segs[1]["start_ms"] == segs[0]["start_ms"] + segs[0]["duration_ms"]
+        )
+        assert sum(seg["duration_ms"] for seg in segs) == manifest["duration_ms"]
+    finally:
+        client.delete(f"/api/v1/reader/books/{book_id}")
 
 
 def test_job_on_unknown_book_returns_404(client: TestClient) -> None:
@@ -515,12 +647,33 @@ def test_identity_formulas_are_stable() -> None:
     assert identity.is_md5("0" * 32) and not identity.is_md5("0" * 31)
 
 
+def test_legacy_manifest_text_is_restored_to_raw_sentence() -> None:
+    raw = "中国，1967年。"
+    meta_chapter = {"sentences": [raw]}
+    legacy = {
+        "first": 0,
+        "count": 1,
+        "segments": [
+            {
+                "index": 0,
+                "text": "中国，一千九百六十七年。",
+                "md5": identity.sentence_md5("中国，一千九百六十七年。"),
+            }
+        ],
+    }
+    fixed = library._enrich_manifest(legacy, meta_chapter)
+    seg = fixed["segments"][0]
+    assert seg["text"] == raw
+    assert seg["n_text"] == "中国，一千九百六十七年。"
+    assert seg["md5"] == identity.sentence_md5(raw)
+
+
 @needs_ffmpeg
 def test_md5_fields_and_book_lookup(client: TestClient) -> None:
     voices = _active_voices(client)
     status = _setup_md5_books(client)
     assert identity.is_md5(status["md5"])
-    assert status["md5_version"] == 1
+    assert status["md5_version"] == identity.MD5_VERSION
     assert identity.is_md5(status["chapters"][0]["md5"])
     chapter_md5 = status["chapters"][0]["md5"]
     book_md5 = status["md5"]
@@ -548,13 +701,14 @@ def test_md5_fields_and_book_lookup(client: TestClient) -> None:
     assert "{chunk}" in cell["audio_url"] and "voice=" in cell["audio_url"]
     assert cell["export_url"].startswith(f"/api/v1/reader/by-md5/{book_md5}/export")
 
-    # 按书 md5 + 指定 book_id 看另一本（还没生成）
+    # 按书 md5 + 指定 book_id 看另一条登记：同一内容换 book_id 会作为别名复用
+    # 同一份语料目录，所以章节/音色与主记录一致，且不会多生成一份语料。
     other = client.get(
         f"/api/v1/reader/by-md5/{book_md5}", params={"book_id": MD5_BOOK_ALIAS}
     ).json()
     assert [row["book_id"] for row in other["books"]] == [MD5_BOOK_ALIAS]
-    assert other["chapters"][0]["voices"] == []
-    assert other["voices"] == []
+    assert other["chapters"][0]["voices"]
+    assert other["voices"]
 
     assert client.get("/api/v1/reader/by-md5/" + "f" * 32).status_code == 404
     assert client.get("/api/v1/reader/by-md5/not-a-md5").status_code == 400

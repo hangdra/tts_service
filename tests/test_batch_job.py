@@ -190,6 +190,276 @@ def test_consumer_md5_job_still_works_for_single_book(client: TestClient) -> Non
         client.delete(f"/api/v1/reader/books/{book['book_id']}")
 
 
+def test_batch_job_pools_all_books_into_one_synthesis_call(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """多本书的句子合进同一个全局句池（一次排序切批），不再逐本串行合成。"""
+    import numpy as np
+
+    from novel_tts.services import synth as synth_service
+
+    book_a = _import(
+        client,
+        "合池测试甲.txt",
+        "第一章 甲一\n短句。\n这一章的第二句明显更长一些。\n"
+        "第二章 甲二\n甲书第二章的句子。\n",
+    )
+    book_b = _import(
+        client,
+        "合池测试乙.txt",
+        "第一章 乙一\n乙书第一章第一句。\n乙书第一章第二句比第一句长很多很多。\n",
+    )
+    voice_id = _voice_id(client)
+    calls: list[dict] = []
+
+    def fake_streaming(groups, voice_arg, on_group=None, progress=None, should_stop=None, **kwargs):
+        call = {"groups": [list(group) for group in groups], **kwargs}
+        calls.append(call)
+        total = sum(len(group) for group in groups)
+        if progress is not None:
+            progress(total, total)
+        for index, group in enumerate(groups):
+            segments = [
+                synth_service.SegmentInfo(
+                    text=text,
+                    start_ms=i * 100,
+                    duration_ms=100,
+                    pause_after_ms=0,
+                    index=i,
+                )
+                for i, text in enumerate(group)
+            ]
+            result = synth_service.SynthResult(
+                audio=np.full(2400, 0.05, dtype=np.float32),
+                sample_rate=24000,
+                cache_key="",
+                cached=False,
+                engine="mock",
+                elapsed_ms=1,
+                segments=segments,
+            )
+            if on_group is not None:
+                on_group(index, result)
+        return {"stopped": False, "parts": total, "groups": len(groups)}
+
+    monkeypatch.setattr(synth_service, "synthesize_groups_streaming", fake_streaming)
+    try:
+        resp = client.post(
+            "/api/v1/reader/batch/job",
+            json={
+                "books": [
+                    {"book_id": book_a["book_id"], "chapters": [0, 1]},
+                    {"book_id": book_b["book_id"], "chapters": [0]},
+                ],
+                "voice_id": voice_id,
+                "speed": 1.0,
+                "engine": "mock",
+                "profile": "wav",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        final = _wait_batch(client)
+        assert final["status"] == "done", final
+        assert final["done_books"] == 2
+        assert len(calls) == 1, "所有书应合并到同一个合成句池一次处理"
+        call = calls[0]
+        groups = call["groups"]
+        assert len(groups) == 3  # 甲书两个章节块 + 乙书一个章节块
+        flat = [sentence for group in groups for sentence in group]
+        assert "短句。" in flat
+        assert "乙书第一章第二句比第一句长很多很多。" in flat
+        assert len(call.get("partial_dirs") or []) == len(groups)
+        assert any("甲" in sentence for sentence in flat)
+        assert any("乙" in sentence for sentence in flat)
+
+        status_a = client.get(
+            f"/api/v1/reader/books/{book_a['book_id']}/status",
+            params={"voice": voice_id},
+        ).json()
+        status_b = client.get(
+            f"/api/v1/reader/books/{book_b['book_id']}/status",
+            params={"voice": voice_id},
+        ).json()
+        assert all(row["ready"] for row in status_a["chapters"])
+        assert status_b["chapters"][0]["ready"] is True
+    finally:
+        client.delete(f"/api/v1/reader/books/{book_a['book_id']}")
+        client.delete(f"/api/v1/reader/books/{book_b['book_id']}")
+
+
+def test_batch_job_sorts_sentences_across_books_by_length(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """引擎实际收到的批次按句长全局排序，跨书交错，批内长短差距更小。"""
+    from types import SimpleNamespace
+
+    from novel_tts.engines.mock import MockEngine
+    from novel_tts.services import synth as synth_service
+
+    book_a = _import(
+        client,
+        "跨书排序甲.txt",
+        "第一章 甲\n甲一。\n甲书这一句比较长一点点。\n甲书最后这句最长最长最长。\n",
+    )
+    book_b = _import(
+        client,
+        "跨书排序乙.txt",
+        "第一章 乙\n乙书这是中等句子。\n乙书这一句最长最长最长最长。\n",
+    )
+    voice_id = _voice_id(client)
+
+    class _SpyMock(MockEngine):
+        def __init__(self) -> None:
+            self.batches: list[list[str]] = []
+
+        def synthesize_batch(self, jobs, speed=1.0, sample_rate=24000, sampling=None):
+            self.batches.append([text for text, _voice in jobs])
+            return [
+                self.synthesize(text, voice, speed=speed, sample_rate=sample_rate, sampling=sampling)
+                for text, voice in jobs
+            ]
+
+    engine = _SpyMock()
+    monkeypatch.setattr(synth_service, "_engine_for", lambda voice, name: engine)
+    monkeypatch.setattr(synth_service, "settings", SimpleNamespace(batch_size=2))
+    try:
+        resp = client.post(
+            "/api/v1/reader/batch/job",
+            json={
+                "books": [
+                    {"book_id": book_a["book_id"], "chapters": [0]},
+                    {"book_id": book_b["book_id"], "chapters": [0]},
+                ],
+                "voice_id": voice_id,
+                "speed": 1.0,
+                "engine": "mock",
+                "profile": "wav",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        final = _wait_batch(client)
+        assert final["status"] == "done", final
+        texts = [text for batch in engine.batches for text in batch]
+        assert len(texts) == 5
+        assert texts == sorted(texts, key=len)
+        # 最短的甲句和中等长度的乙句在同一批：确实跨书合池了
+        assert any(
+            any("甲" in text for text in batch) and any("乙" in text for text in batch)
+            for batch in engine.batches
+        )
+    finally:
+        client.delete(f"/api/v1/reader/books/{book_a['book_id']}")
+        client.delete(f"/api/v1/reader/books/{book_b['book_id']}")
+
+
+def test_batch_progress_moves_before_output_chunks_finish(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """多书合池时，句子合成完就累计进度，不能等整块 10 句凑齐才动。"""
+    import threading
+
+    import numpy as np
+
+    from novel_tts.services import synth as synth_service
+
+    book_a = _import(
+        client,
+        "进度提前甲.txt",
+        "第一章 甲\n甲书第一句。\n甲书第二句稍微长一点。\n",
+    )
+    book_b = _import(
+        client,
+        "进度提前乙.txt",
+        "第一章 乙\n乙书第一句。\n乙书第二句也长一点。\n",
+    )
+    voice_id = _voice_id(client)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fake_streaming(
+        groups,
+        voice_arg,
+        on_units=None,
+        on_group=None,
+        on_batch_groups=None,
+        progress=None,
+        should_stop=None,
+        **kwargs,
+    ):
+        total = sum(len(group) for group in groups)
+        # 第一批只完成第一本书的一句，但还没凑齐任何输出块（每本书都是 1 块）。
+        if on_batch_groups is not None:
+            on_batch_groups([0])
+        if on_units is not None:
+            on_units([(0, len(groups[0][0]), 100, 50)])
+        if progress is not None:
+            progress(1, total)
+        entered.set()
+        release.wait(5)
+        for index, group in enumerate(groups):
+            segments = [
+                synth_service.SegmentInfo(
+                    text=text,
+                    start_ms=i * 100,
+                    duration_ms=100,
+                    pause_after_ms=0,
+                    index=i,
+                )
+                for i, text in enumerate(group)
+            ]
+            result = synth_service.SynthResult(
+                audio=np.full(2400, 0.05, dtype=np.float32),
+                sample_rate=24000,
+                cache_key="",
+                cached=False,
+                engine="mock",
+                elapsed_ms=1,
+                segments=segments,
+            )
+            if on_group is not None:
+                on_group(index, result)
+        return {"stopped": False, "parts": total, "groups": len(groups)}
+
+    monkeypatch.setattr(synth_service, "synthesize_groups_streaming", fake_streaming)
+    try:
+        resp = client.post(
+            "/api/v1/reader/batch/job",
+            json={
+                "books": [
+                    {"book_id": book_a["book_id"], "chapters": [0]},
+                    {"book_id": book_b["book_id"], "chapters": [0]},
+                ],
+                "voice_id": voice_id,
+                "speed": 1.0,
+                "engine": "mock",
+                "profile": "wav",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert entered.wait(5), "模拟合成没有开始"
+        data = client.get("/api/v1/reader/batch/job").json()["batch"]
+        assert data["status"] == "running"
+        assert data["task_sentences_done"] == 1
+        assert data["task_chars_done"] > 0
+        assert data["task_chunks_done"] == 0
+        assert 0 < data["percent"] < 100
+        assert data["intermediate_sentences"] == 1
+        assert data["intermediate_chars"] > 0
+        assert data["rtf_synth_ms"] == 50
+        assert data["rtf_audio_ms"] == 100
+        assert data["batch"] and data["batch"]["done"] == 1
+        assert data["current"] and data["current"]["book_id"] == book_a["book_id"]
+        release.set()
+        final = _wait_batch(client)
+        assert final["status"] == "done", final
+        assert final["task_sentences_done"] == final["task_sentences_total"]
+        assert final["task_chars_done"] == final["task_chars_total"]
+    finally:
+        release.set()
+        client.delete(f"/api/v1/reader/books/{book_a['book_id']}")
+        client.delete(f"/api/v1/reader/books/{book_b['book_id']}")
+
+
 def test_running_batch_file_is_reported_as_interrupted(
     client: TestClient, monkeypatch, tmp_path: Path
 ) -> None:

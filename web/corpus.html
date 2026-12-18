@@ -267,7 +267,7 @@
       '<span class="pill">总大小 <b>' + esc(fmtBytes(t.bytes)) + '</b></span>' +
       '<span class="pill">总朗读时间 <b>' + esc(fmtDuration(t.duration_ms)) + '</b></span>';
     $('#overviewHint').textContent = S.books.length
-      ? '已生成朗读语料的电子书共 ' + S.books.length + ' 本。勾选后可批量删除整本语料（不动小说源文件）；点击书名查看章节列表与 AI 音色明细。'
+      ? '已生成朗读语料的电子书共 ' + S.books.length + ' 本。勾选后可批量删除整本语料（只删朗读语料，保留电子书登记，仍可在「批量合成」页选择）；点击书名查看章节列表与 AI 音色明细。'
       : '还没有已生成的朗读语料。先去「批量合成」生成一套，或从 ebook-library 触发合成。';
   }
 
@@ -750,7 +750,8 @@
       (books.length > 10 ? ' 等 ' + books.length + ' 本' : '');
     const message = '确定删除所选 ' + books.length + ' 本电子书的全部朗读语料？\n\n' + names +
       '\n\n将删除约 ' + fmtBytes(totalBytes) + ' 语料（' + fmtInt(totalChunks) + ' 块）。' +
-      '\n只删除服务端的 .readaloud 语料目录与登记记录，不动小说源文件；删除后需要重新合成才能恢复。';
+      '\n只删除朗读语料（各音色版本的音频与块清单），保留电子书登记与章节文本，不动小说源文件；' +
+      '删除后这些电子书仍会出现在「批量合成」页的已收录列表里，需要重新合成才能恢复语料。';
     if (!confirm(message)) return;
     S.deleting = true;
     stopPreview();
@@ -760,7 +761,16 @@
     let done = 0;
     for (const book of books) {
       try {
-        await api('/api/v1/reader/books/' + encodeURIComponent(book.book_id), { method: 'DELETE' });
+        const variantIds = (book.voices || [])
+          .map(voice => voice.variant_id)
+          .filter(Boolean);
+        if (variantIds.length) {
+          await api('/api/v1/reader/books/' + encodeURIComponent(book.book_id) + '/corpus/delete', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ voices: variantIds, chapters: null })
+          });
+        }
         done += 1;
         S.selectedBooks.delete(book.book_id);
       } catch (err) {

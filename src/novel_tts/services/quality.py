@@ -82,6 +82,55 @@ def pause_allowance_sec(text: str) -> float:
     )
 
 
+def slow_retries() -> int:
+    """语速偏慢时额外换 seed 重试的次数（0 关闭）。"""
+    return max(0, min(5, _env_int("NOVEL_TTS_QC_SLOW_RETRIES", 2)))
+
+
+def slow_min_units() -> int:
+    """只对足够长的片段检查“整体语速偏慢”。
+
+    对白/旁白分段后，长句会被切成更短的片段；阈值从 30 降到 8，避免
+    “长句整体偏慢”检查因拆分而失效（短句仍有最小长度门槛保护）。
+    """
+    return max(1, _env_int("NOVEL_TTS_QC_SLOW_MIN_UNITS", 8))
+
+
+def slow_sec_per_char() -> float:
+    """长片段超过这个“总时长 / 可发声字数”就认为明显偏慢（默认 0.4 秒/字）。"""
+    return max(0.05, _env_float("NOVEL_TTS_QC_SLOW_SEC_PER_CHAR", 0.4))
+
+
+def speech_rate_sec_per_char(
+    data: np.ndarray,
+    sample_rate: int,
+    text: str,
+) -> float | None:
+    """返回长片段的总时长/可发声字数；短片段或带显式长停顿标点时返回 None。
+
+    这类偏慢不是质量硬失败（音频仍然清晰可听），由合成层换 seed 取更快的
+    版本；带省略号/破折号的文本本来就允许拉长停顿，不参与该检查。
+    """
+    if not text or _LONG_PAUSE_RE.search(text):
+        return None
+    units = spoken_units(text)
+    if units < slow_min_units():
+        return None
+    samples = len(np.asarray(data).reshape(-1))
+    if samples <= 0:
+        return None
+    return samples / max(1, int(sample_rate)) / units
+
+
+def is_slow_speech(
+    data: np.ndarray,
+    sample_rate: int,
+    text: str,
+) -> bool:
+    rate = speech_rate_sec_per_char(data, sample_rate, text)
+    return rate is not None and rate > slow_sec_per_char()
+
+
 def _frame_features(
     data: np.ndarray,
     sample_rate: int,

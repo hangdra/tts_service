@@ -14,6 +14,7 @@ from .. import __version__
 from ..config import settings
 from ..engines import default_engine_name, get_engine
 from ..platform import paths
+from ..services import markup_config
 from ..services import voices as voice_service
 from . import markup, reader, speech, studio, system, voices
 
@@ -24,6 +25,8 @@ async def lifespan(_app: FastAPI):
     paths.assert_no_c_paths()
     voice_service.ensure_seed()
     voice_service.sync_presets()
+    # 首次启动落盘默认配置，之后用户直接改 data/readaloud/inline-markup.json 即可。
+    markup_config.ensure_file()
     engine_name = default_engine_name()
     if engine_name in {"qwen3tts", "mlx"}:
         # 后台预加载模型，避免第一次试听再等
