@@ -298,6 +298,16 @@
     return /[\p{L}\p{N}]/u.test(text);
   }
 
+  var PART_START_OPENERS = "“”‘’\"'「」『』《》〈〉【〔（([{";
+  function isPartStart(ch) {
+    return !!ch && (/[\p{L}\p{N}]/u.test(ch) || PART_START_OPENERS.indexOf(ch) >= 0);
+  }
+  function nextPartStartOk(chars, k) {
+    var j = k;
+    while (j < chars.length && isWhitespace(chars[j])) j++;
+    return j >= chars.length || isPartStart(chars[j]);
+  }
+
   /**
    * R6：只在引号 / 括号外部、且位于空白或“的/了/着”之后做软切。
    * 找不到自然停顿就保持原样，绝不在词中间硬切。
@@ -321,10 +331,12 @@
         var nextChar = slice[k];
         var prevChar = slice[k - 1];
         if (isWhitespace(nextChar)) {
-          cut = k;
-          break;
+          if (nextPartStartOk(slice, k)) {
+            cut = k;
+            break;
+          }
         }
-        if (PARTICLES.indexOf(prevChar) >= 0 && nextChar && !isAlnum(nextChar)) {
+        if (PARTICLES.indexOf(prevChar) >= 0 && isPartStart(nextChar)) {
           cut = k;
           break;
         }

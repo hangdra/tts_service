@@ -37,7 +37,79 @@ def test_book_parser_matches_reader_identity() -> None:
         "有人喊了一声！",
         "“走吧。”他说。",
     ]
-    assert book_import.book_id_for("测试书", parsed["chapters"]) == "bk_bd4e612f01d63"
+    assert (
+        book_import.book_id_for("测试书", parsed["chapters"])
+        == "bk_581c0900882b976baef366e451612396"
+    )
+    assert (
+        book_import.book_id_for("另一个书名", parsed["chapters"])
+        == "bk_581c0900882b976baef366e451612396"
+    )
+
+
+def test_indented_paragraphs_define_volume_and_chapter() -> None:
+    text = (
+        "第一部\n"
+        "序言（节选）\n"
+        "\n"
+        "    这些文字本来应该叫历史的，可笔者能依靠的，只有自己的记忆了。\n"
+        "    写出来缺乏历史的严谨。\n"
+        "\n"
+        "第二部\n"
+        "后记\n"
+        "\n"
+        "    另一段正文。\n"
+    )
+    parsed = book_import.parse_book(text)
+    assert [vol["title"] for vol in parsed["volumes"]] == ["第一部", "第二部"]
+    assert [ch["title"] for ch in parsed["chapters"]] == ["序言（节选）", "后记"]
+    assert [ch["vol"] for ch in parsed["chapters"]] == [0, 1]
+    chapters = book_import.chapters_for_register(parsed)
+    assert chapters[0]["sentences"] == [
+        "这些文字本来应该叫历史的，可笔者能依靠的，只有自己的记忆了。",
+        "写出来缺乏历史的严谨。",
+    ]
+
+
+def test_indented_single_heading_is_chapter() -> None:
+    parsed = book_import.parse_book("开场白\n\n    第一段。\n    第二段。\n")
+    assert [ch["title"] for ch in parsed["chapters"]] == ["开场白"]
+    assert parsed["volumes"] == []
+
+
+def test_indented_short_excerpt_keeps_original_titles() -> None:
+    parsed = book_import.parse_book("卷一 起\n序言\n\n    短。\n")
+    assert [vol["title"] for vol in parsed["volumes"]] == ["卷一 起"]
+    assert [ch["title"] for ch in parsed["chapters"]] == ["序言"]
+
+
+def test_mostly_unindented_text_keeps_regex_structure() -> None:
+    text = (
+        "第一章 甲\n"
+        "    一句缩进的开头。\n"
+        + "普通段落很长" * 80
+        + "。\n"
+        "第二章 乙\n普通正文。\n"
+    )
+    parsed = book_import.parse_book(text)
+    assert [ch["title"] for ch in parsed["chapters"]] == ["第一章 甲", "第二章 乙"]
+
+
+def test_indented_structure_keeps_long_unindented_line_as_body() -> None:
+    long_line = "这是一行没有缩进的长正文" + "字" * 60 + "。"
+    text = (
+        "第一章 甲\n"
+        + "    " + "正文" * 80 + "。\n"
+        + long_line + "\n"
+        + "    " + "后续" * 20 + "。\n"
+        + "《全书完》\n"
+        + "\n"
+        + "    后记：收尾\n"
+        + "    结尾正文。\n"
+    )
+    parsed = book_import.parse_book(text)
+    assert [ch["title"] for ch in parsed["chapters"]] == ["第一章 甲", "后记：收尾"]
+    assert long_line in parsed["chapters"][0]["text"]
 
 
 def test_import_endpoint_creates_synthesizable_book(client: TestClient) -> None:
@@ -132,6 +204,40 @@ def test_books_list_dedupes_same_content_registered_twice(client: TestClient) ->
     finally:
         for book_id in book_ids:
             client.delete(f"/api/v1/reader/books/{book_id}")
+
+
+def test_md5_book_id_alias_becomes_primary(client: TestClient) -> None:
+    legacy_id = "bk_pytest_legacy_id"
+    payload = {
+        "name": "md5 主 ID 测试",
+        "total": 1,
+        "chapters": [
+            {"index": 0, "title": "第一章", "sentences": ["第一句。", "第二句。"]}
+        ],
+    }
+    client.delete(f"/api/v1/reader/books/{legacy_id}")
+    first = client.put(f"/api/v1/reader/books/{legacy_id}", json=payload)
+    assert first.status_code == 200, first.text
+    md5 = first.json()["md5"]
+    new_id = "bk_" + md5
+    client.delete(f"/api/v1/reader/books/{new_id}")
+    try:
+        renamed = dict(payload)
+        renamed["name"] = "md5 主 ID 改名测试"
+        second = client.put(f"/api/v1/reader/books/{new_id}", json=renamed)
+        assert second.status_code == 200, second.text
+        assert second.json()["book_id"] == new_id
+        assert second.json()["storage_dir"] == first.json()["storage_dir"]
+
+        books = client.get("/api/v1/reader/books").json()["books"]
+        matched = [book for book in books if book.get("md5") == md5]
+        assert len(matched) == 1
+        assert matched[0]["book_id"] == new_id
+        # 旧 ID 仍保留为兼容别名
+        assert client.get(f"/api/v1/reader/books/{legacy_id}/status").status_code == 200
+    finally:
+        client.delete(f"/api/v1/reader/books/{new_id}")
+        client.delete(f"/api/v1/reader/books/{legacy_id}")
 
 
 def test_active_job_endpoint_returns_running_job(
@@ -241,7 +347,7 @@ def test_server_batch_page_is_available_without_download_stats(
     assert "合成语料句子" in html
     assert "合成字数" in html
     assert "sentenceLine" in html
-    assert "中间态完成数据" in html
+    assert "中间态临时数据块" in html
     assert "intermediateStat" in html
     assert "chapterStat" not in html
     assert "本地已有数据" in html

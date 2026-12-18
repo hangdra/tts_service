@@ -286,6 +286,7 @@ def test_manifest_keeps_raw_text_and_normalized_n_text(
         assert manifest["segment_version"] == 2
         assert seg["text"] == "中国，一千九百六十七年。"
         assert seg["n_text"] == "中国，一千九百六十七年。"
+        assert seg["raw_text"] == raw
         assert seg["sentence_text"] == raw
         assert seg["part_index"] == 0 and seg["part_count"] == 1
         assert seg["kind"] == "narration"
@@ -339,6 +340,7 @@ def test_manifest_segments_follow_engine_parts(
         assert manifest["segment_count"] == 2
         segs = manifest["segments"]
         assert [seg["text"] for seg in segs] == ["他怒吼道：", "“滚出去！”"]
+        assert [seg["raw_text"] for seg in segs] == ["他怒吼道：", "“滚出去！”"]
         assert [seg["part_index"] for seg in segs] == [0, 1]
         assert [seg["index"] for seg in segs] == [0, 0]
         assert all(seg["sentence_text"] == raw for seg in segs)
@@ -1062,3 +1064,33 @@ def test_storage_compact_job_recompresses_history(client: TestClient, voice_id: 
     assert manifest_after["bitrate"] == 16000
     assert manifest_after["bytes"] < manifest_before["bytes"]
     client.delete(f"/api/v1/reader/books/{BOOK_ID}")
+
+
+def test_resync_chapters_from_source_rebuilds_old_book(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "book.txt"
+    source.write_text(
+        "第一部\n序言（节选）\n\n    这些文字本来应该叫历史的。\n",
+        encoding="utf-8",
+    )
+    meta = {
+        "total": 1,
+        "chapters": {
+            "0": {
+                "index": 0,
+                "title": "正文",
+                "sentences": ["旧分章。"],
+                "hash": "old",
+            }
+        },
+    }
+    purged: list[int] = []
+    monkeypatch.setattr(
+        library, "_purge_chapter_files", lambda book_id, chapter: purged.append(chapter)
+    )
+
+    assert library._resync_chapters_from_source("bk_test", meta, source)
+    assert list(meta["chapters"]) == ["0"]
+    assert meta["chapters"]["0"]["title"] == "序言（节选）"
+    assert meta["chapters"]["0"]["sentences"] == ["这些文字本来应该叫历史的。"]
+    assert meta["total"] == 1
+    assert purged == [0]

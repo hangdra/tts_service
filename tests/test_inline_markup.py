@@ -369,6 +369,50 @@ def test_dialogue_parts_do_not_split_quoted_terms() -> None:
     assert "".join(part.text for part in parts) == text
 
 
+def test_mingjiao_quoted_terms_are_not_treated_as_dialogue() -> None:
+    """“名叫”里的“叫”不是说话动词，不能把引号专名拆成对白/旁白碎片。"""
+    text = "梁萧这屈曲掌力却是出自“星罗散手”，名叫“天弧掌力”，意即天上之弧。"
+    parts = markup.split_dialogue_parts(text)
+    assert [part.kind for part in parts] == ["narration"]
+    assert "".join(part.text for part in parts) == text
+    unit = synth._unit_from_marked_sentence(
+        text, split_markup=True, split_dialogue=True
+    )
+    assert unit is not None
+    assert [part.text for part in unit.parts] == [text]
+
+
+def test_tiny_narration_fragment_merges_into_neighbor() -> None:
+    """孤立的两字旁白片段（如“，笑道：”）并入相邻片段，避免单独合成拖长。"""
+    parts = markup.split_dialogue_parts("，笑道：“他叫梁萧么？”")
+    assert len(parts) == 1
+    assert parts[0].text == "，笑道：“他叫梁萧么？”"
+
+
+def test_punctuation_after_dialogue_follows_previous_part() -> None:
+    """引号后的逗号并入前一对白片段，不能成为下一旁白片段的开头。"""
+    text = "他说道：“滚出去”，然后转身离开。"
+    parts = markup.split_dialogue_parts(text)
+    assert [part.kind for part in parts] == ["narration", "dialogue", "narration"]
+    assert parts[1].text == "“滚出去”，"
+    assert parts[2].text == "然后转身离开。"
+    assert "".join(part.text for part in parts) == text
+
+
+def test_raw_part_texts_restore_original_digits_and_quotes() -> None:
+    from novel_tts.frontend import normalize
+
+    raw = "他喊道：“1967年！”"
+    normalized = normalize.normalize_for_speech(raw)
+    unit = synth._unit_from_marked_sentence(
+        normalized, split_markup=True, split_dialogue=True
+    )
+    assert unit is not None and len(unit.parts) == 2
+    raw_parts = synth.raw_part_texts(raw, unit.parts)
+    assert "".join(raw_parts) == raw
+    assert any("1967" in part for part in raw_parts)
+
+
 def test_dialogue_parts_keep_quotes_whole_and_mark_kinds() -> None:
     text = (
         "龙入海呆了呆，暗道：“虽不知此人身份，但他有此将才，今日若不死，势必后患无穷！”"

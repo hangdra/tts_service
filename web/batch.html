@@ -233,9 +233,10 @@
     <div id="charLine" style="font-size:16px;font-weight:600;margin-top:4px">合成字数 0 / 0（0.0%）</div>
     <div id="batchLine" class="hint" style="margin-top:4px"></div>
     <div id="phaseLine" class="status muted" style="margin-top:6px">等待开始</div>
-    <div class="stats" style="grid-template-columns:repeat(2,1fr)">
-      <div class="stat"><b id="chunkStat">0/—</b><span>合成块（全部所选书的句子统一按长度排序后切批，整批写入中间文件即完成）</span></div>
-      <div class="stat"><b id="intermediateStat">0 字 / 0 句 / 0 块</b><span>中间态完成数据（等待合并最终落盘）</span></div>
+    <div class="stats" style="grid-template-columns:repeat(3,1fr)">
+      <div class="stat"><b id="chunkStat">0/—</b><span>合成批（全部所选书的片段统一按长度排序后切批，整批写入中间文件即完成）</span></div>
+      <div class="stat"><b id="intermediateStat">0 字 / 0 句 / 0 块</b><span>中间态临时数据块（等待临时块切分最终合并落盘）</span></div>
+      <div class="stat"><b id="qcFailStat">0</b><span>质检失败次数（本次任务首轮和每次重试中，质检不通过都计一次）</span></div>
     </div>
     <div class="stats" id="timeStats">
       <div class="stat"><b id="estTotalTime">—</b><span>预估总时间</span></div>
@@ -248,7 +249,7 @@
       <div class="perf-label">
         实时率 RTF
         <span class="help" tabindex="0" role="img" aria-label="RTF 说明"
-              data-tip="RTF（实时率）= 纯合成耗时 ÷ 合成的语料可播放时长。本页优先按当前任务已合成句子（写入中间文件即计入）的累计纯合成耗时 ÷ 音频时长统计；没有当前任务数据时回退最近 5 条已完成块记录。不含 Opus 编码（与下一批重叠）和模型加载/预热（进程级一次性）。数值越低越快。">?</span>
+              data-tip="RTF（实时率）= 纯合成耗时 ÷ 合成的语料可播放时长。本页优先按当前任务已合成片段（写入中间文件即计入）的累计纯合成耗时 ÷ 音频时长统计；没有当前任务数据时回退最近 5 条已完成块记录。不含 Opus 编码（与下一批重叠）和模型加载/预热（进程级一次性）。数值越低越快。">?</span>
       </div>
       <div class="perf-value" id="rtfValue">—</div>
       <div class="hint" id="rtfDetail">最近 5 条真实合成记录：加载中…</div>
@@ -863,6 +864,10 @@
       let cls = '';
       if (item) {
         const statusLabel = labels[item.status] || item.status || '';
+        const message = String(item.message || '').trim();
+        const messageNote = message && message !== statusLabel
+          ? ' · <span class="muted">' + esc(message) + '</span>'
+          : '';
         const total = Number(item.pending_chars || 0);
         const done = Number(item.done_chars || 0);
         const pct = item.percent != null
@@ -873,7 +878,7 @@
           '<span class="muted">' + esc(statusLabel) + '</span> · ' +
           '<span class="book-progress-num">' + fmtInt(done) + ' / ' + fmtInt(total) +
           ' 字（' + Number(pct || 0).toFixed(1) + '%）</span>' +
-          (item.message ? ' · <span class="muted">' + esc(item.message) + '</span>' : '');
+          messageNote;
       } else {
         const rows = rowsOf(entry.bookId);
         const set = readSelected(entry.bookId);
@@ -1363,7 +1368,7 @@
     const batchTotal = Number(batch && batch.total) || 0;
     const batchDone = Math.max(0, Math.min(batchTotal, Number(batch && batch.done) || 0));
     const batchText = source.status === 'running' && batchTotal > 0
-      ? '当前批 ' + fmtInt(batchDone) + '/' + fmtInt(batchTotal) + ' 句（' +
+      ? '当前批 ' + fmtInt(batchDone) + '/' + fmtInt(batchTotal) + ' 片段（' +
         Math.floor(batchDone / batchTotal * 100) + '%）'
       : '';
     const totalSentences = source.task_sentences_total != null
@@ -1422,7 +1427,7 @@
     $('#phaseLine').className = 'status ' + (source.status === 'error' ? 'danger' :
       source.status === 'done' ? 'success' : 'muted');
     const aggregated = Array.isArray(source.items) && source.items.length > 0;
-    const useSynthBatches = !aggregated || Number(source.synth_batches_total || 0) > 0;
+    const useSynthBatches = Number(source.synth_batches_total || 0) > 0;
     const chunkDone = useSynthBatches
       ? Number(source.synth_batches_done || 0)
       : Number(source.task_chunks_done || 0);
@@ -1439,6 +1444,7 @@
       fmtInt(source.intermediate_chars || 0) + ' 字 / ' +
       fmtInt(source.intermediate_sentences || 0) + ' 句 / ' +
       fmtInt(source.intermediate_chunks || 0) + ' 块';
+    $('#qcFailStat').textContent = fmtInt(Number(source.qc_failures || 0));
 
     const hasElapsed = source.elapsed_sec != null;
     const elapsed = Number(source.elapsed_sec || 0);

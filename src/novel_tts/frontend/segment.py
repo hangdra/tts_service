@@ -21,6 +21,7 @@ SENT_END = "。！？!?…‥；;."
 CLOSERS = "”’」』）)"
 SECONDARY = "，,、：:"
 PARTICLES = "的了着"
+_PART_START_OPENERS = set("“”‘’\"'「」『』《》〈〉【〔（([{")
 
 #: 句末停顿（毫秒）按“去掉句尾闭引号 / 闭括号后的最后一个字符”分别配置。
 #: ``default`` 是未列出的结束符，``empty`` 是去掉闭引号后没有剩余文字的情况。
@@ -82,6 +83,18 @@ def _is_digit(ch: str | None) -> bool:
 
 def _is_whitespace(ch: str | None) -> bool:
     return bool(ch) and ch.isspace()
+
+
+def _is_part_start(ch: str | None) -> bool:
+    """句子（软切子段）不能以逗号/句号等符号开头；只允许文字或引号/括号开头。"""
+    return bool(ch) and (ch.isalnum() or ch in _PART_START_OPENERS)
+
+
+def _next_part_start_ok(chars: list[str], k: int) -> bool:
+    j = k
+    while j < len(chars) and chars[j].isspace():
+        j += 1
+    return j >= len(chars) or _is_part_start(chars[j])
 
 
 def _is_boundary(ch: str) -> bool:
@@ -227,9 +240,10 @@ def _soft_split_text(chars: list[str], max_chars: int) -> list[tuple[list[str], 
             next_char = part[k]
             prev_char = part[k - 1]
             if _is_whitespace(next_char):
-                cut = k
-                break
-            if prev_char in PARTICLES and next_char and not _is_ascii_alnum(next_char):
+                if _next_part_start_ok(part, k):
+                    cut = k
+                    break
+            if prev_char in PARTICLES and _is_part_start(next_char):
                 cut = k
                 break
         if cut <= 0:

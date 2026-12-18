@@ -124,12 +124,101 @@ _SPEECH_VERB_WORDS = (
     r"骂道|骂|念道|念|叹道|叹|喝道|喝|嚷道|嚷|呼道|呼|吟道|吟|"
     r"低语|喃喃|嘀咕|嘟囔"
 )
-_SPEECH_VERB_END_RE = re.compile(rf"(?:{_SPEECH_VERB_WORDS}|道)$")
+_SPEECH_VERB_END_RE = re.compile(
+    rf"(?P<verb>{_SPEECH_VERB_WORDS}|道)$"
+)
 _SPEECH_SUFFIX_RE = re.compile(
-    rf"^[，,]?\s*[\u4e00-\u9fff]{{0,4}}(?:{_SPEECH_VERB_WORDS}|道)"
+    rf"^[，,]?\s*[\u4e00-\u9fff]{{0,4}}(?P<verb>{_SPEECH_VERB_WORDS}|道)"
 )
 # 这些字前面的“道”通常不是“说道”的“道”（知道 / 难道 / 味道 …）。
 _NON_SPEECH_DAO_PREFIX = set("知难味街门频报公霸厚人通轨")
+# 单字动词常见非“说话”用法：名叫/叫做/称叫、学问、想念、吃喝…
+_NON_SPEECH_VERB_PREFIX = {
+    "叫": set("名做称字"),
+    "问": set("学"),
+    "念": set("想惦思"),
+    "喝": set("吃"),
+}
+
+
+def _speech_verb_match_ok(raw: str, match: re.Match[str]) -> bool:
+    """排除“名叫 / 叫做 / 知道 / 学问”等不是说话动词的假阳性。"""
+    verb = match.group("verb")
+    start = match.start("verb")
+    prev = raw[start - 1] if start > 0 else ""
+    if verb == "道":
+        return prev not in _NON_SPEECH_DAO_PREFIX
+    return prev not in _NON_SPEECH_VERB_PREFIX.get(verb, set())
+
+
+def _speakable_units(text: str) -> int:
+    return sum(1 for ch in (text or "") if ch.isalnum())
+
+
+def _merge_tiny_narration_parts(parts: list["MarkupPart"]) -> list["MarkupPart"]:
+    """合并只有两三个字的旁白碎片，避免孤立合成时模型拖长/失控。
+
+    例如 ``“A”，笑道：“B”`` 里的 ``，笑道：`` 只有 2 个可发声字，单独送引擎
+    很容易超时或变调；并入相邻片段后语义完整，也减少合成片段数。
+    """
+    if len(parts) <= 1:
+        return parts
+    out: list["MarkupPart"] = []
+    for part in parts:
+        tiny_narration = (
+            part.kind == "narration" and _speakable_units(part.text) <= 2
+        )
+        if tiny_narration and out:
+            prev = out[-1]
+            out[-1] = MarkupPart(
+                text=prev.text + part.text,
+                emotion=prev.emotion or part.emotion,
+                kind=prev.kind,
+            )
+        else:
+            out.append(part)
+    if len(out) >= 2:
+        first = out[0]
+        if first.kind == "narration" and _speakable_units(first.text) <= 2:
+            second = out[1]
+            out[1] = MarkupPart(
+                text=first.text + second.text,
+                emotion=first.emotion or second.emotion,
+                kind=second.kind,
+            )
+            out.pop(0)
+    return out
+
+
+_DIALOGUE_SEP_PUNCT = set("，,、；;：:。！？!?…‥")
+
+
+def _move_leading_punctuation(
+    piece: str, parts: list["MarkupPart"]
+) -> str:
+    """把紧跟在引号后的逗号/句号等并入前一个对白片段。
+
+    引号外紧跟的标点语法上属于外层叙述，但放到下一个片段开头会形成
+    ``，名叫`` 这种以标点开头的碎片；并入前一对白既保留原文顺序，也让
+    下一片段从完整词语开始，TTS 更稳定。
+    """
+    if not piece or not parts or parts[-1].kind != "dialogue":
+        return piece
+    i = 0
+    while i < len(piece) and piece[i].isspace():
+        i += 1
+    if i >= len(piece) or piece[i] not in _DIALOGUE_SEP_PUNCT:
+        return piece
+    j = i
+    while j < len(piece) and (piece[j] in _DIALOGUE_SEP_PUNCT or piece[j].isspace()):
+        j += 1
+    prev = parts[-1]
+    parts[-1] = MarkupPart(
+        text=prev.text + piece[:j],
+        emotion=prev.emotion,
+        kind=prev.kind,
+    )
+    return piece[j:]
 
 
 @dataclass
@@ -759,15 +848,18 @@ def _looks_like_dialogue(
         return True
     match = _SPEECH_VERB_END_RE.search(before)
     if match:
-        token = match.group(0)
+        token = match.group("verb")
         if token != "道":
+            if not _speech_verb_match_ok(before, match):
+                return False
             return True
         prev = before[match.start() - 1] if match.start() > 0 else ""
         if prev not in _NON_SPEECH_DAO_PREFIX:
             return True
 
     after = raw_sentence[span.end + 1 :].lstrip()
-    return bool(_SPEECH_SUFFIX_RE.match(after))
+    suffix = _SPEECH_SUFFIX_RE.match(after)
+    return bool(suffix and _speech_verb_match_ok(after, suffix))
 
 
 def split_dialogue_parts(text: str) -> list[MarkupPart]:
@@ -800,7 +892,7 @@ def split_dialogue_parts(text: str) -> list[MarkupPart]:
         if start < cursor:
             continue
         if start > cursor:
-            piece = raw[cursor:start]
+            piece = _move_leading_punctuation(raw[cursor:start], parts)
             if piece:
                 parts.append(MarkupPart(text=piece, emotion=None, kind="narration"))
         quote = raw[start:end]
@@ -808,8 +900,12 @@ def split_dialogue_parts(text: str) -> list[MarkupPart]:
             parts.append(MarkupPart(text=quote, emotion=None, kind="dialogue"))
         cursor = end
     if cursor < len(raw):
-        parts.append(MarkupPart(text=raw[cursor:], emotion=None, kind="narration"))
-    return parts or [MarkupPart(text=raw, emotion=None, kind="narration")]
+        piece = _move_leading_punctuation(raw[cursor:], parts)
+        if piece:
+            parts.append(MarkupPart(text=piece, emotion=None, kind="narration"))
+    return _merge_tiny_narration_parts(
+        parts or [MarkupPart(text=raw, emotion=None, kind="narration")]
+    )
 
 
 def _analyze_sentence(

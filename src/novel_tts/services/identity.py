@@ -17,7 +17,7 @@
 `segments[].sentence_text`，数字转汉字等朗读归一化结果写在 `text` / `n_text`；
 句子 md5 仍由 `sentence_text` 计算，不能用片段文本改写。
 
-`MD5_VERSION` 与 ebook-library 保持一致：当前为 2。算法本身没有变化，版本号
+`MD5_VERSION` 与 ebook-library 保持一致：当前为 3。算法本身没有变化，版本号
 用于让旧缓存重新校验/重写。
 """
 
@@ -29,7 +29,7 @@ from pathlib import Path
 from .tts_cache import normalize_sentence_text as cache_normalize_text
 from .tts_cache import sentence_md5 as cache_sentence_md5
 
-MD5_VERSION = 2
+MD5_VERSION = 3
 MD5_ALGO = "md5"
 
 

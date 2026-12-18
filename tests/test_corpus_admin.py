@@ -493,6 +493,78 @@ def test_public_job_progress_uses_intermediate_synthesis_stats() -> None:
     assert out["eta_sec"] == pytest.approx(15, abs=1)
 
 
+def test_public_job_intermediate_chunks_counts_partial_chunks() -> None:
+    """中间态块数按已有 .part 的块统计，不要求整块片段凑齐或已组装。"""
+    from novel_tts.services import library as library_service
+
+    job = {
+        "status": "running",
+        "started_at_ts": time.time() - 5,
+        "total": 10,
+        "done": 0,
+        "synth_done": 0,
+        "partial_chunks": 4,
+        "pending_chars": 1000,
+        "pending_sentences": 20,
+        "task_chars_done": 30,
+        "task_sentences_done": 0,
+        "saved_chars": 0,
+        "saved_sentences": 0,
+        "rtf_synth_ms": 100,
+        "rtf_audio_ms": 10000,
+    }
+    out = library_service._public_job(job)
+    assert out["intermediate_chunks"] == 4
+    assert out["intermediate_chars"] == 30
+    assert out["intermediate_sentences"] == 0
+
+    # 真实合成路径：直接采用 .part 中间文件累计的字数/句子数/块数。
+    job.update(
+        {
+            "partial_parts_seen": True,
+            "partial_chunks": 6,
+            "partial_chars": 456,
+            "partial_sentences": 3,
+        }
+    )
+    out = library_service._public_job(job)
+    assert out["intermediate_chunks"] == 6
+    assert out["intermediate_chars"] == 456
+    assert out["intermediate_sentences"] == 3
+
+
+def test_public_job_eta_uses_calibration_and_live_rtf(monkeypatch) -> None:
+    """ETA 用校准音频时长 × 当前任务 RTF，不再用早期 done_chars 外推。"""
+    from novel_tts.services import library as library_service
+
+    monkeypatch.setattr(
+        library_service.estimate_service,
+        "predict",
+        lambda *args, **kwargs: {"estimated_ms": 100_000, "estimated_audio_ms": 200_000},
+    )
+    job = {
+        "status": "running",
+        "started_at_ts": time.time() - 10,
+        "voice_id": "v_pytest_eta",
+        "engine": "qwen3tts",
+        "speed": 1.0,
+        "total": 10,
+        "done": 0,
+        "pending_chars": 1000,
+        "pending_sentences": 10,
+        "task_chars_done": 100,
+        "task_sentences_done": 1,
+        "saved_chars": 0,
+        "saved_sentences": 0,
+        # 当前任务实测 RTF = 400 / 10000 = 0.04
+        "rtf_synth_ms": 400,
+        "rtf_audio_ms": 10000,
+    }
+    out = library_service._public_job(job)
+    # 剩余 900 字对应校准音频 200s（predict 桩固定返回），× 0.04 = 8s
+    assert out["eta_sec"] == pytest.approx(8.0, abs=0.1)
+
+
 def test_streaming_job_cleans_partial_files_after_saving(client: TestClient) -> None:
     from novel_tts.services import library as library_service
 

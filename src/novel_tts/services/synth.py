@@ -69,6 +69,7 @@ def interactive_pending() -> bool:
 
 #: 文本前端 / 缓存键规则变化时递增，旧条目会自然失配而不是返回过期音频
 CACHE_PIPELINE_VERSION = 5
+PART_SPLIT_VERSION = 2
 MARKUP_PIPELINE_VERSION = markup.MARKUP_VERSION
 MARKUP_PART_PAUSE_MS = 60
 
@@ -291,6 +292,30 @@ def _units_from_marked_sentences(
     return units
 
 
+def raw_part_texts(
+    raw_sentence: str, parts: list[SegmentPartInfo]
+) -> list[str]:
+    """把引擎片段还原成原句里的连续原文片段，供消费端逐片段高亮。
+
+    片段切分基于归一化后的朗读文本（数字转汉字、引号对白切分等），直接拿
+    ``part.text`` 可能在原句里找不到。这里用同一套切分规则重新处理原句，
+    得到长度/顺序一一对应的原文片段；实在对不上时退回片段自身的文本。
+    """
+    raw = str(raw_sentence or "")
+    if not parts:
+        return []
+    if len(parts) == 1:
+        return [raw]
+    for split_markup in (True, False):
+        for split_dialogue in (True, False):
+            unit = _unit_from_marked_sentence(
+                raw, split_markup=split_markup, split_dialogue=split_dialogue
+            )
+            if unit is not None and len(unit.parts) == len(parts):
+                return [str(part.text or "") for part in unit.parts]
+    return [str(part.text or "") for part in parts]
+
+
 def _units_from_marked_text(
     marked_text: str,
     *,
@@ -385,80 +410,26 @@ def _markup_signature(units: list[SpeechUnit]) -> dict | None:
     }
 
 
-def _qc_piece_strict(
-    piece: np.ndarray,
+def _raise_quality_failure(
     sentence: str,
     voice: VoiceAsset,
-    engine: TTSEngine,
+    engine: Any,
     speed: float,
     sample_rate: int,
     params: SamplingParams,
-) -> tuple[np.ndarray, int]:
-    """输出质检：首次不通过时同参重试一次，再用递增 seed 兜底。
-
-    返回 (音频, 实际额外尝试次数)；仍不通过则抛 QualityError。
-    批量合成和任务级流式调度共用这套质检，保证两条路径行为一致。
-    """
-    piece = np.asarray(piece, dtype=np.float32)
-    report = quality.check_audio(piece, sample_rate, sentence)
-    if report.ok:
-        return piece, 0
-    retries = 0
-    attempts: list[tuple[SamplingParams, np.ndarray, quality.QualityReport]] = [
-        (params, piece, report)
-    ]
-    # 1) 先用完全相同的一组采样参数（含 seed）重试一次，确认失败可复现。
-    retries += 1
-    retry = engine.synthesize(
-        sentence,
-        voice,
-        speed=speed,
-        sample_rate=sample_rate,
-        sampling=params,
-    )
-    retry = np.asarray(retry, dtype=np.float32)
-    retry_report = quality.check_audio(retry, sample_rate, sentence)
-    attempts.append((params, retry, retry_report))
-    if retry_report.ok:
-        return retry, retries
-    # 2) 固定 seed 时同参重试是确定性的，坏输出每次完全一样（例如
-    #    "□ 凤歌" + 克隆音色 seed 42 只出 0.08 s 音频）。按 seed+1…
-    #    +N 再兜底重试几次，换一条采样轨迹往往就能正常生成。
-    fallback: tuple[np.ndarray, quality.QualityReport] | None = None
-    for shift in range(1, quality.seed_retries() + 1):
-        alt_params = (
-            params
-            if params.seed is None
-            else replace(params, seed=int(params.seed) + shift)
-        )
-        retries += 1
-        alt = engine.synthesize(
-            sentence,
-            voice,
-            speed=speed,
-            sample_rate=sample_rate,
-            sampling=alt_params,
-        )
-        alt = np.asarray(alt, dtype=np.float32)
-        alt_report = quality.check_audio(alt, sample_rate, sentence)
-        attempts.append((alt_params, alt, alt_report))
-        if alt_report.ok:
-            fallback = (alt, alt_report)
-            logger.warning(
-                "质检失败，换 seed=%s 兜底成功: %r",
-                alt_params.seed,
-                sentence[:40],
-            )
-            break
-    if fallback is not None:
-        return fallback[0], retries
-    _last_params, last_piece, last_report = attempts[-1]
+    *,
+    reports: list[quality.QualityReport],
+    seeds: list[int | None],
+    first_piece: np.ndarray,
+    last_piece: np.ndarray,
+    last_report: quality.QualityReport,
+) -> None:
     metadata = {
         "voice_id": voice.voice_id,
         "engine": engine.name,
         "sampling": params.canonical(),
-        "attempts": [attempt[2].to_dict() for attempt in attempts],
-        "attempt_seeds": [attempt[0].seed for attempt in attempts],
+        "attempts": [report.to_dict() for report in reports],
+        "attempt_seeds": list(seeds),
         "speed": speed,
         "sample_rate": sample_rate,
     }
@@ -467,10 +438,10 @@ def _qc_piece_strict(
     retry_path = None
     try:
         first_path = quality.record_failed_audio(
-            attempts[0][1],
+            first_piece,
             sample_rate,
             sentence,
-            reason=",".join(attempts[0][2].issues),
+            reason=",".join((reports[0].issues if reports else [])),
             metadata={**metadata, "attempt": 1},
         )
         retry_path = quality.record_failed_audio(
@@ -478,7 +449,7 @@ def _qc_piece_strict(
             sample_rate,
             sentence,
             reason=",".join(last_report.issues),
-            metadata={**metadata, "attempt": len(attempts)},
+            metadata={**metadata, "attempt": len(reports)},
         )
         raw_error = f"；原始音频: {first_path} / {retry_path}"
     except Exception as exc:  # noqa: BLE001
@@ -492,94 +463,183 @@ def _qc_piece_strict(
     )
 
 
-def _soft_slow_retry(
-    piece: np.ndarray,
-    sentence: str,
-    voice: VoiceAsset,
+def _slow_rate(piece: np.ndarray, text: str, sample_rate: int) -> float | None:
+    """返回大于慢速阈值的“秒/字”速率；不慢时返回 None。"""
+    rate = quality.speech_rate_sec_per_char(piece, sample_rate, text)
+    if rate is not None and rate > quality.slow_sec_per_char():
+        return rate
+    return None
+
+
+def _retry_failed_pieces(
+    failures: list[dict[str, Any]],
     engine: TTSEngine,
+    *,
     speed: float,
     sample_rate: int,
     params: SamplingParams,
-    *,
-    retry_same_seed: bool = False,
-) -> tuple[np.ndarray, int]:
-    """长句整体语速偏慢时，换 seed / 单条重试并取更快的版本。
+    batch_size: int,
+    wait_interactive: bool = False,
+    should_stop: Callable[[], bool] | None = None,
+    on_qc_failure: Callable[[int], None] | None = None,
+) -> tuple[dict[int, np.ndarray], int, bool]:
+    """把首轮质检未通过的片段攒起来，等正常片段全部跑完后按批重试。
 
-    这不是硬性质检失败：换种子后仍慢也保留已生成的最快版本，不会让任务失败。
+    每个 ``failure`` 含 index / text / voice / piece / report / mode；
+    ``mode`` 为 ``hard``（硬质检失败）或 ``slow``（语速偏慢，音频仍可用）。
+    重试不再重复同一组参数，直接从 ``seed+1`` 开始整批换种子。
+    返回 (已恢复的 {index: 音频}, 额外尝试次数, 是否被停止)。
     """
-    rate = quality.speech_rate_sec_per_char(piece, sample_rate, sentence)
-    if rate is None or rate <= quality.slow_sec_per_char():
-        return piece, 0
+    if not failures:
+        return {}, 0, False
 
-    trials: list[SamplingParams] = []
-    if retry_same_seed:
-        # 批量里的“慢”可能来自批内 RNG 行位置；同样参数单独跑一次往往就正常。
-        trials.append(params)
-    if params.seed is not None:
-        for shift in range(1, quality.slow_retries() + 1):
-            trials.append(replace(params, seed=int(params.seed) + shift))
-    if not trials:
-        return piece, 0
+    def report_qc_failure() -> None:
+        if on_qc_failure is None:
+            return
+        try:
+            on_qc_failure(1)
+        except Exception:  # noqa: BLE001  回调失败不能中断合成
+            logger.debug("synth QC failure callback failed", exc_info=True)
 
-    best = piece
-    best_rate = rate
+    logger.warning(
+        "首轮质检未通过 %d 个片段，等其它片段首轮完成后按批重试", len(failures)
+    )
+    active: list[dict[str, Any]] = []
+    resolved: dict[int, np.ndarray] = {}
+    unrecoverable: list[dict[str, Any]] = []
+    for raw in failures:
+        mode = str(raw.get("mode") or "hard")
+        piece = np.asarray(raw["piece"], dtype=np.float32)
+        report = raw["report"]
+        rec: dict[str, Any] = {
+            "index": int(raw["index"]),
+            "text": str(raw["text"]),
+            "voice": raw["voice"],
+            "mode": mode,
+            "first_piece": piece,
+            "last_piece": piece,
+            "last_report": report,
+            "reports": [report],
+            "seeds": [params.seed],
+            "best_piece": None,
+            "best_rate": None,
+            "budget": (
+                quality.slow_retries()
+                if mode == "slow"
+                else quality.seed_retries()
+            ),
+        }
+        if mode == "slow":
+            rec["best_piece"] = piece
+            rec["best_rate"] = raw.get("rate")
+        if rec["budget"] <= 0:
+            if mode == "slow":
+                resolved[rec["index"]] = piece
+            else:
+                unrecoverable.append(rec)
+            continue
+        active.append(rec)
+
     retries = 0
-    for trial_params in trials:
-        retries += 1
-        alt = engine.synthesize(
-            sentence,
-            voice,
-            speed=speed,
-            sample_rate=sample_rate,
-            sampling=trial_params,
-        )
-        alt = np.asarray(alt, dtype=np.float32)
-        report = quality.check_audio(alt, sample_rate, sentence)
-        if not report.ok:
-            continue
-        alt_rate = quality.speech_rate_sec_per_char(alt, sample_rate, sentence)
-        if alt_rate is None:
-            continue
-        if alt_rate < best_rate:
-            best = alt
-            best_rate = alt_rate
-        if alt_rate <= quality.slow_sec_per_char():
+    stopped = False
+    max_rounds = max((rec["budget"] for rec in active), default=0)
+    for round_no in range(1, max_rounds + 1):
+        if not active:
             break
-    if best is not piece:
-        logger.warning(
-            "语速偏慢，重试后 %.3f→%.3f 秒/字: %r",
-            rate,
-            best_rate,
-            sentence[:40],
+        if should_stop is not None and should_stop():
+            stopped = True
+            break
+        round_params = (
+            params
+            if params.seed is None
+            else replace(params, seed=int(params.seed) + round_no)
         )
-    return best, retries
+        eligible = [rec for rec in active if rec["budget"] >= round_no]
+        for start in range(0, len(eligible), batch_size):
+            if should_stop is not None and should_stop():
+                stopped = True
+                break
+            if wait_interactive:
+                while interactive_pending():
+                    time.sleep(0.02)
+            chunk = eligible[start : start + batch_size]
+            jobs = [(rec["text"], rec["voice"]) for rec in chunk]
+            try:
+                pieces = engine.synthesize_batch(
+                    jobs,
+                    speed=speed,
+                    sample_rate=sample_rate,
+                    sampling=round_params,
+                )
+            except MemoryError:
+                raise
+            except Exception:
+                pieces = [
+                    engine.synthesize(
+                        text,
+                        voice,
+                        speed=speed,
+                        sample_rate=sample_rate,
+                        sampling=round_params,
+                    )
+                    for text, voice in jobs
+                ]
+            for rec, piece in zip(chunk, pieces):
+                piece = np.asarray(piece, dtype=np.float32)
+                report = quality.check_audio(piece, sample_rate, rec["text"])
+                rec["last_piece"] = piece
+                rec["last_report"] = report
+                rec["reports"].append(report)
+                rec["seeds"].append(round_params.seed)
+                retries += 1
+                if not report.ok:
+                    report_qc_failure()
+                    continue
+                slow_rate = _slow_rate(piece, rec["text"], sample_rate)
+                if slow_rate is None:
+                    resolved[rec["index"]] = piece
+                    continue
+                report_qc_failure()
+                if rec["best_rate"] is None or slow_rate < rec["best_rate"]:
+                    rec["best_piece"] = piece
+                    rec["best_rate"] = slow_rate
+        if stopped:
+            break
+        next_active: list[dict[str, Any]] = []
+        for rec in active:
+            if rec["index"] in resolved:
+                continue
+            if rec["budget"] <= round_no:
+                if rec["mode"] == "slow" or rec["best_piece"] is not None:
+                    resolved[rec["index"]] = rec["best_piece"]
+                else:
+                    unrecoverable.append(rec)
+            else:
+                next_active.append(rec)
+        active = next_active
 
-
-def _qc_piece(
-    piece: np.ndarray,
-    sentence: str,
-    voice: VoiceAsset,
-    engine: TTSEngine,
-    speed: float,
-    sample_rate: int,
-    params: SamplingParams,
-    *,
-    retry_same_seed: bool = False,
-) -> tuple[np.ndarray, int]:
-    piece, retries = _qc_piece_strict(
-        piece, sentence, voice, engine, speed, sample_rate, params
-    )
-    piece, slow_retries = _soft_slow_retry(
-        piece,
-        sentence,
-        voice,
-        engine,
-        speed,
-        sample_rate,
-        params,
-        retry_same_seed=retry_same_seed,
-    )
-    return piece, retries + slow_retries
+    if not stopped:
+        for rec in active:
+            if rec["mode"] == "slow" or rec["best_piece"] is not None:
+                resolved[rec["index"]] = rec["best_piece"]
+            else:
+                unrecoverable.append(rec)
+    if unrecoverable and not stopped:
+        rec = unrecoverable[0]
+        _raise_quality_failure(
+            rec["text"],
+            rec["voice"],
+            engine,
+            speed,
+            sample_rate,
+            params,
+            reports=rec["reports"],
+            seeds=rec["seeds"],
+            first_piece=rec["first_piece"],
+            last_piece=rec["last_piece"],
+            last_report=rec["last_report"],
+        )
+    return resolved, retries, stopped
 
 
 def _synth_pieces(
@@ -594,12 +654,14 @@ def _synth_pieces(
     kinds: list[str | None] | None = None,
     progress: Callable[[int, int], None] | None = None,
     background: bool = False,
+    on_qc_failure: Callable[[int], None] | None = None,
 ) -> list[np.ndarray]:
     """按批合成，返回与 sentences 同序的音频片段。
 
     `stats` 用于回收"引擎里到底花了多久 / 分了几批"，写进 `x-tts-timing`。
-   每个片段在返回前都要过输出质检；首次不通过时用同一组参数单独重试一次，
-    仍不通过则抛出 QualityError，绝不让退化音频进入拼接结果或缓存。
+    每个片段在返回前都要过输出质检；首轮不通过的片段（含语速偏慢）先攒起来，
+    等这一池正常片段全部跑完后按批从 seed+1 开始重试，仍不通过则抛出 QualityError，
+    绝不让退化音频进入拼接结果或缓存。
     `progress(done, total)` 在每个引擎批完成后回调一次，供预生成任务显示
     长批次的合成进度（跨块合并后一批可达几百句，一次引擎调用要几十秒）。
     """
@@ -612,11 +674,19 @@ def _synth_pieces(
     job_voices = voices if voices is not None else [voice] * len(sentences)
     params = SamplingParams.coerce(sampling, base=SamplingParams.defaults())
     batch_size = max(1, settings.batch_size)
-    # 先按对白/旁白分组，再按字数排序；没有分类时等价于原来的纯长度排序。
-    def _order_key(i: int) -> tuple[int, int]:
-        kind = kinds[i] if kinds is not None else None
-        rank = 0 if kind == "dialogue" else 1 if kind == "narration" else 2
-        return rank, len(sentences[i])
+
+    def _report_qc_failure() -> None:
+        if on_qc_failure is None:
+            return
+        try:
+            on_qc_failure(1)
+        except Exception:  # noqa: BLE001  回调失败不能中断合成
+            logger.debug("synth QC failure callback failed", exc_info=True)
+
+    # 只按字数排序。不能先按对白/旁白分组：没有对白的书会被其它书的所有
+    # 对白片段永久排在后面，进度长时间为 0。
+    def _order_key(i: int) -> int:
+        return len(sentences[i])
 
     order = sorted(range(len(sentences)), key=_order_key)
     pieces_by_index: dict[int, np.ndarray] = {}
@@ -625,6 +695,7 @@ def _synth_pieces(
     retries = 0
     calls = 0
     batch_sizes: list[int] = []
+    failures: list[dict[str, Any]] = []
     # 先按长度排序，再按批大小切：长句自然聚到末尾的小尾批，短句仍能吃满批。
     # 实测跨 200 句的大池子排序 + 批 32，比逐块 10 句快约 2 倍。
     for start in range(0, len(order), batch_size):
@@ -663,25 +734,48 @@ def _synth_pieces(
         batch_sizes.append(len(group))
         for i, piece in zip(slot, group_pieces):
             t_qc = time.perf_counter()
-            piece, used_retries = _qc_piece(
-                piece,
-                sentences[i],
-                job_voices[i],
-                engine,
-                speed,
-                sample_rate,
-                params,
-                retry_same_seed=len(group_jobs) > 1,
-            )
-            retries += used_retries
+            report = quality.check_audio(piece, sample_rate, sentences[i])
+            slow_rate = None
+            if report.ok:
+                slow_rate = _slow_rate(piece, sentences[i], sample_rate)
+            if report.ok and slow_rate is None:
+                pieces_by_index[i] = piece
+            else:
+                _report_qc_failure()
+                failures.append(
+                    {
+                        "index": i,
+                        "text": sentences[i],
+                        "voice": job_voices[i],
+                        "piece": piece,
+                        "report": report,
+                        "mode": "slow" if report.ok else "hard",
+                        "rate": slow_rate,
+                    }
+                )
             quality_ms += (time.perf_counter() - t_qc) * 1000
-            pieces_by_index[i] = piece
         done_units = min(start + len(slot), len(order))
         if progress is not None:
             try:
                 progress(done_units, len(order))
             except Exception:  # noqa: BLE001  进度回调失败不能中断合成
                 logger.debug("synth progress callback failed", exc_info=True)
+    if failures:
+        t_retry = time.perf_counter()
+        resolved, retry_attempts, _stopped = _retry_failed_pieces(
+            failures,
+            engine,
+            speed=speed,
+            sample_rate=sample_rate,
+            params=params,
+            batch_size=batch_size,
+            wait_interactive=background,
+            on_qc_failure=on_qc_failure,
+        )
+        retries += retry_attempts
+        quality_ms += (time.perf_counter() - t_retry) * 1000
+        for index, piece in resolved.items():
+            pieces_by_index[index] = piece
     if stats is not None:
         stats["engine_ms"] = int(round(engine_ms))
         stats["engine_calls"] = calls
@@ -800,6 +894,7 @@ def _voice_config_for_engine(
         "sampling_params": params,
         "extra": {
             "pipeline_version": CACHE_PIPELINE_VERSION,
+            "part_split_version": PART_SPLIT_VERSION,
             "voice_content_hash": voice.content_hash or "",
             "ref_text": voice.ref_text or "",
             "design": voice.design or {},
@@ -863,6 +958,7 @@ def _render(
     sampling: SamplingParams | None = None,
     cache_text: str | None = None,
     bake_sentence_pauses: bool = True,
+    on_qc_failure: Callable[[int], None] | None = None,
 ) -> SynthResult:
     started = time.perf_counter()
     params = SamplingParams.coerce(sampling, base=SamplingParams.defaults())
@@ -939,6 +1035,7 @@ def _render(
             stats=timing,
             voices=part_voices,
             kinds=part_kinds,
+            on_qc_failure=on_qc_failure,
         )
     except quality.QualityError as exc:
         try:
@@ -1040,6 +1137,7 @@ def synthesize(
     use_cache: bool = True,
     sampling: SamplingParams | dict | None = None,
     auto_markup: bool = True,
+    on_qc_failure: Callable[[int], None] | None = None,
 ) -> SynthResult:
     t_frontend = time.perf_counter()
     engine = _engine_for(voice, engine_name)
@@ -1061,6 +1159,7 @@ def synthesize(
         timing,
         sampling=params,
         cache_text=text,
+        on_qc_failure=on_qc_failure,
     )
 
 
@@ -1074,6 +1173,7 @@ def synthesize_sentences(
     sampling: SamplingParams | dict | None = None,
     auto_markup: bool = True,
     bake_sentence_pauses: bool = True,
+    on_qc_failure: Callable[[int], None] | None = None,
 ) -> SynthResult:
     """按调用方给好的句子列表合成，返回 1:1 的时间轴。
 
@@ -1122,6 +1222,7 @@ def synthesize_sentences(
         sampling=params,
         cache_text=cache_text,
         bake_sentence_pauses=bake_sentence_pauses,
+        on_qc_failure=on_qc_failure,
     )
     if len(result.segments) != len(prepared):
         # 缓存里的时间轴条数对不上（旧缓存/文本被前端改写），重算一份
@@ -1135,6 +1236,7 @@ def synthesize_sentences(
             sampling=params,
             cache_text=cache_text,
             bake_sentence_pauses=bake_sentence_pauses,
+            on_qc_failure=on_qc_failure,
         )
     for seg, (original_index, _text) in zip(result.segments, prepared):
         seg.index = original_index
@@ -1192,6 +1294,7 @@ def synthesize_groups(
     auto_markup: bool = True,
     progress: Callable[[int, int], None] | None = None,
     context_breaks: Iterable[int] | None = None,
+    on_qc_failure: Callable[[int], None] | None = None,
 ) -> list[SynthResult]:
     """一次批量合成多个独立句组，返回与 groups 一一对应的结果。
 
@@ -1222,6 +1325,7 @@ def synthesize_groups(
                     sampling=sampling,
                     auto_markup=auto_markup,
                     bake_sentence_pauses=False,
+                    on_qc_failure=on_qc_failure,
                 )
             )
             done_units += len(group)
@@ -1295,6 +1399,7 @@ def synthesize_groups(
         kinds=part_kinds,
         progress=progress,
         background=True,
+        on_qc_failure=on_qc_failure,
     )
     engine_ms = int(round((time.perf_counter() - t_engine) * 1000))
 
@@ -1385,7 +1490,9 @@ def synthesize_groups_streaming(
     on_stats: Callable[[int, int, int, int], None] | None = None,
     on_batches: Callable[[int, int], None] | None = None,
     on_units: Callable[[list[tuple[int, int, int, int]]], None] | None = None,
+    on_parts: Callable[[list[tuple[int, int, int, int]]], None] | None = None,
     on_batch_groups: Callable[[list[int]], None] | None = None,
+    on_qc_failure: Callable[[int], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
     partial_dir: str | Path | None = None,
     partial_dirs: list[str | Path | None] | None = None,
@@ -1490,13 +1597,13 @@ def synthesize_groups_streaming(
 
     # 把每个块拆成引擎最小合成片段，记录 片段 -> 块 的归属和块内顺序。
     part_texts: list[str] = []
-    part_kinds: list[str | None] = []
     part_voices: list[VoiceAsset] = []
     part_groups: list[int] = []
     part_idents: list[tuple[int, int]] = []
     part_units: list[int] = []
     unit_remaining: list[int] = []
     unit_chars: list[int] = []
+    part_chars: list[int] = []
     group_part_ids: list[list[int]] = [[] for _ in groups]
     styled_voices: dict[str | None, VoiceAsset] = {None: voice}
     for group_index, units in enumerate(group_units):
@@ -1509,6 +1616,10 @@ def synthesize_groups_streaming(
                 else unit.text
             )
             unit_chars.append(len(raw_sentence))
+            unit_total_chars = len(raw_sentence)
+            part_lengths = [max(1, len(part.text)) for part in unit.parts]
+            weight_total = sum(part_lengths) or 1
+            remaining_chars = unit_total_chars
             for part_i, part in enumerate(unit.parts):
                 styled = styled_voices.get(part.emotion)
                 if styled is None:
@@ -1516,12 +1627,20 @@ def synthesize_groups_streaming(
                     styled_voices[part.emotion] = styled
                 part_index = len(part_texts)
                 part_texts.append(part.text)
-                part_kinds.append(part.kind)
                 part_voices.append(styled)
                 part_groups.append(group_index)
                 part_idents.append((orig_i, part_i))
                 part_units.append(unit_id)
                 group_part_ids[group_index].append(part_index)
+                if part_i == len(unit.parts) - 1:
+                    char_share = remaining_chars
+                else:
+                    char_share = int(
+                        round(unit_total_chars * part_lengths[part_i] / weight_total)
+                    )
+                    char_share = max(0, min(char_share, remaining_chars))
+                remaining_chars -= char_share
+                part_chars.append(char_share)
 
     total_parts = len(part_texts)
     # 片段音频不留在内存：每批合成完立刻写进该块自己的中间文件（int16 PCM，
@@ -1542,6 +1661,7 @@ def synthesize_groups_streaming(
     unit_audio_ms: dict[int, float] = {}
     unit_engine_ms: dict[int, float] = {}
     cached_unit_events: list[tuple[int, int, int, int]] = []
+    cached_part_events: list[tuple[int, int, int, int]] = []
 
     def _report_units(events: list[tuple[int, int, int, int]]) -> None:
         if on_units is None or not events:
@@ -1550,6 +1670,22 @@ def synthesize_groups_streaming(
             on_units(events)
         except Exception:  # noqa: BLE001
             logger.debug("synth unit stats callback failed", exc_info=True)
+
+    def _report_parts(events: list[tuple[int, int, int, int]]) -> None:
+        if on_parts is None or not events:
+            return
+        try:
+            on_parts(events)
+        except Exception:  # noqa: BLE001
+            logger.debug("synth part stats callback failed", exc_info=True)
+
+    def _report_qc_failure(delta: int = 1) -> None:
+        if on_qc_failure is None:
+            return
+        try:
+            on_qc_failure(int(delta))
+        except Exception:  # noqa: BLE001
+            logger.debug("synth QC failure callback failed", exc_info=True)
 
     def _emit_group(group_index: int) -> None:
         t_assemble = time.perf_counter()
@@ -1624,6 +1760,64 @@ def synthesize_groups_streaming(
             except OSError:
                 pass
 
+    def _commit_part(
+        part_id: int, piece: np.ndarray, engine_share_ms: float
+    ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int] | None]:
+        """把一个已通过质检的片段写入中间文件，并更新句/块进度。"""
+        nonlocal done_sentences, done_chars, window_audio_ms
+        piece = np.asarray(piece, dtype=np.float32)
+        group_index = part_groups[part_id]
+        dur_ms = len(piece) / max(1, sample_rate) * 1000
+        window_audio_ms += dur_ms
+        group_engine_ms[group_index] += engine_share_ms
+        handle = chunk_files.get(group_index)
+        if handle is None:
+            if persistent and group_keys is not None:
+                chapter, chunk = group_keys[group_index]
+                directory = resolved_partial_dirs[group_index]
+                if directory is None:
+                    raise RuntimeError("缺少块中间文件目录")
+                handle, _existing = partials.open_for_resume(
+                    partials.part_path(directory, chapter, chunk),
+                    group_hashes[group_index],
+                    config_key,
+                    config_sig,
+                )
+            else:
+                handle = tempfile.TemporaryFile(
+                    mode="w+b", buffering=0, dir=str(paths.tmp_dir())
+                )
+            chunk_files[group_index] = handle
+        sentence_index, part_index = part_idents[part_id]
+        part_meta[part_id] = partials.append_part(
+            handle, sentence_index, part_index, piece
+        )
+        part_ready[part_id] = True
+        part_event = (
+            group_index,
+            part_chars[part_id],
+            int(round(dur_ms)),
+            int(round(engine_share_ms)),
+        )
+        unit_id = part_units[part_id]
+        unit_audio_ms[unit_id] = unit_audio_ms.get(unit_id, 0.0) + dur_ms
+        unit_engine_ms[unit_id] = unit_engine_ms.get(unit_id, 0.0) + engine_share_ms
+        unit_remaining[unit_id] -= 1
+        unit_event = None
+        if unit_remaining[unit_id] <= 0:
+            done_sentences += 1
+            done_chars += unit_chars[unit_id]
+            unit_event = (
+                group_index,
+                int(unit_chars[unit_id]),
+                int(round(unit_audio_ms.pop(unit_id, 0.0))),
+                int(round(unit_engine_ms.pop(unit_id, 0.0))),
+            )
+        group_remaining[group_index] -= 1
+        if group_remaining[group_index] <= 0:
+            _emit_group(group_index)
+        return part_event, unit_event
+
     # 续跑：校验 hash/配置后复用上一次任务写到中间文件的片段，跳过已合成部分。
     cached_parts = 0
     if persistent and group_keys is not None:
@@ -1638,6 +1832,21 @@ def synthesize_groups_streaming(
             handle, available = partials.open_for_resume(
                 path, group_hashes[group_index], config_key, config_sig
             )
+            expected_keys = {part_idents[part_id] for part_id in part_ids}
+            if any(key not in expected_keys for key in available):
+                # 片段切分规则调整后，旧 .part 里可能残留原句的旧 part_index
+                # （例如合并了短旁白片段）；只丢弃切分不兼容的这一块，其余块照常续跑。
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                handle, available = partials.open_for_resume(
+                    path, group_hashes[group_index], config_key, config_sig
+                )
             chunk_files[group_index] = handle
             for part_id in part_ids:
                 meta = available.get(part_idents[part_id])
@@ -1646,6 +1855,7 @@ def synthesize_groups_streaming(
                 part_meta[part_id] = meta
                 part_ready[part_id] = True
                 cached_parts += 1
+                cached_part_events.append((group_index, part_chars[part_id], 0, 0))
                 group_remaining[group_index] -= 1
                 unit_id = part_units[part_id]
                 unit_remaining[unit_id] -= 1
@@ -1658,12 +1868,11 @@ def synthesize_groups_streaming(
 
     # 排序/分批始终按本任务的全部片段进行，这样“合成块”就是按长度排序后的
     # 第 1 批(32 条)、第 2 批……；复用的中间片段仍占它原来的序号，不改变分批。
-    def _part_order_key(i: int) -> tuple[int, int]:
-        kind = part_kinds[i]
-        rank = 0 if kind == "dialogue" else 1 if kind == "narration" else 2
-        return rank, len(part_texts[i])
+    def _part_order_key(i: int) -> int:
+        return len(part_texts[i])
 
     order = sorted(range(total_parts), key=_part_order_key)
+    _report_parts(cached_part_events)
     _report_units(cached_unit_events)
 
     # 空块（没有可合成片段）和复用后已经齐全的块直接产出，避免永远等不到。
@@ -1683,6 +1892,7 @@ def synthesize_groups_streaming(
     stopped = False
     done_parts = 0
     done_batches = 0
+    failures: list[dict[str, Any]] = []
 
     def _report_batches() -> None:
         if on_batches is None:
@@ -1737,73 +1947,41 @@ def synthesize_groups_streaming(
                     for text, part_voice in group_jobs
                 ]
             batch_engine_ms = (time.perf_counter() - t0) * 1000
-            checked: list[np.ndarray] = []
-            for i, piece in zip(missing, batch_pieces):
-                checked_piece, _retries = _qc_piece(
-                    piece,
-                    part_texts[i],
-                    part_voices[i],
-                    engine,
-                    speed,
-                    sample_rate,
-                    params,
-                    retry_same_seed=len(missing) > 1,
-                )
-                checked.append(checked_piece)
-            durations_ms = [
-                len(piece) / max(1, sample_rate) * 1000 for piece in checked
+            initial_durations_ms = [
+                len(piece) / max(1, sample_rate) * 1000 for piece in batch_pieces
             ]
-            total_batch_audio_ms = sum(durations_ms) or 1.0
+            total_batch_audio_ms = sum(initial_durations_ms) or 1.0
             window_synth_ms += batch_engine_ms
-            window_audio_ms += sum(durations_ms)
             batch_unit_events: list[tuple[int, int, int, int]] = []
-            for i, piece, dur_ms in zip(missing, checked, durations_ms):
-                group_index = part_groups[i]
+            batch_part_events: list[tuple[int, int, int, int]] = []
+            for i, piece, dur_ms in zip(missing, batch_pieces, initial_durations_ms):
                 engine_share_ms = batch_engine_ms * dur_ms / total_batch_audio_ms
-                group_engine_ms[group_index] += engine_share_ms
-                handle = chunk_files.get(group_index)
-                if handle is None:
-                    if persistent and group_keys is not None:
-                        chapter, chunk = group_keys[group_index]
-                        directory = resolved_partial_dirs[group_index]
-                        if directory is None:
-                            raise RuntimeError("缺少块中间文件目录")
-                        handle, _existing = partials.open_for_resume(
-                            partials.part_path(directory, chapter, chunk),
-                            group_hashes[group_index],
-                            config_key,
-                            config_sig,
-                        )
-                    else:
-                        handle = tempfile.TemporaryFile(
-                            mode="w+b", buffering=0, dir=str(paths.tmp_dir())
-                        )
-                    chunk_files[group_index] = handle
-                sentence_index, part_index = part_idents[i]
-                part_meta[i] = partials.append_part(
-                    handle, sentence_index, part_index, piece
-                )
-                part_ready[i] = True
-                unit_id = part_units[i]
-                unit_audio_ms[unit_id] = unit_audio_ms.get(unit_id, 0.0) + dur_ms
-                unit_engine_ms[unit_id] = (
-                    unit_engine_ms.get(unit_id, 0.0) + engine_share_ms
-                )
-                unit_remaining[unit_id] -= 1
-                if unit_remaining[unit_id] <= 0:
-                    done_sentences += 1
-                    done_chars += unit_chars[unit_id]
-                    batch_unit_events.append(
-                        (
-                            group_index,
-                            int(unit_chars[unit_id]),
-                            int(round(unit_audio_ms.pop(unit_id, 0.0))),
-                            int(round(unit_engine_ms.pop(unit_id, 0.0))),
-                        )
+                report = quality.check_audio(piece, sample_rate, part_texts[i])
+                slow_rate = None
+                if report.ok:
+                    slow_rate = _slow_rate(piece, part_texts[i], sample_rate)
+                if report.ok and slow_rate is None:
+                    part_event, unit_event = _commit_part(
+                        i, piece, engine_share_ms
                     )
-                group_remaining[group_index] -= 1
-                if group_remaining[group_index] <= 0:
-                    _emit_group(group_index)
+                    batch_part_events.append(part_event)
+                    if unit_event is not None:
+                        batch_unit_events.append(unit_event)
+                else:
+                    _report_qc_failure()
+                    failures.append(
+                        {
+                            "index": i,
+                            "text": part_texts[i],
+                            "voice": part_voices[i],
+                            "piece": piece,
+                            "report": report,
+                            "engine_share_ms": engine_share_ms,
+                            "mode": "slow" if report.ok else "hard",
+                            "rate": slow_rate,
+                        }
+                    )
+            _report_parts(batch_part_events)
             _report_units(batch_unit_events)
             if on_stats is not None:
                 try:
@@ -1823,6 +2001,43 @@ def synthesize_groups_streaming(
                 progress(done_parts, total_parts)
             except Exception:  # noqa: BLE001
                 logger.debug("synth progress callback failed", exc_info=True)
+    if failures and not stopped:
+        failure_by_index = {int(rec["index"]): rec for rec in failures}
+        resolved, _retry_attempts, retry_stopped = _retry_failed_pieces(
+            failures,
+            engine,
+            speed=speed,
+            sample_rate=sample_rate,
+            params=params,
+            batch_size=batch_size,
+            wait_interactive=True,
+            should_stop=should_stop,
+            on_qc_failure=_report_qc_failure,
+        )
+        retry_part_events: list[tuple[int, int, int, int]] = []
+        retry_unit_events: list[tuple[int, int, int, int]] = []
+        for part_id, piece in resolved.items():
+            rec = failure_by_index[part_id]
+            part_event, unit_event = _commit_part(
+                part_id, piece, float(rec.get("engine_share_ms") or 0.0)
+            )
+            retry_part_events.append(part_event)
+            if unit_event is not None:
+                retry_unit_events.append(unit_event)
+        _report_parts(retry_part_events)
+        _report_units(retry_unit_events)
+        if retry_stopped:
+            stopped = True
+        if on_stats is not None:
+            try:
+                on_stats(
+                    done_sentences,
+                    done_chars,
+                    int(round(window_synth_ms)),
+                    int(round(window_audio_ms)),
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("synth stats callback failed", exc_info=True)
     for handle in chunk_files.values():
         try:
             handle.close()

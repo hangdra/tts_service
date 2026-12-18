@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from novel_tts.services import library
+
 
 @pytest.fixture(scope="module")
 def client() -> TestClient:
@@ -55,7 +57,57 @@ def test_batch_page_offers_multi_book_selection_and_grouped_chapters(
     assert "data-book-all" in html
     assert "chapter-book" in html
     assert "bookProgress" in html
+    assert "qcFailStat" in html
+    assert "message !== statusLabel" in html
     assert "/api/v1/reader/batch/job" in html
+
+
+def test_batch_merges_alias_book_ids_for_same_physical_book(
+    client: TestClient,
+) -> None:
+    imported = _import(
+        client,
+        "批量别名测试.txt",
+        "第一章 甲\n天空中飘着细雨。\n",
+    )
+    book_id = imported["book_id"]
+    alias_id = "bk_pytest_batch_alias"
+    resp = client.put(
+        f"/api/v1/reader/books/{alias_id}",
+        json={
+            "name": imported["name"],
+            "total": 1,
+            "chapters": [
+                {"index": 0, "title": "第一章 甲", "sentences": ["天空中飘着细雨。"]}
+            ],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    try:
+        books = client.get("/api/v1/reader/books").json()["books"]
+        matched = [b for b in books if b["book_id"] in {book_id, alias_id}]
+        assert len(matched) == 1
+        assert matched[0]["book_id"] == book_id
+
+        merged = library._merge_batch_requests(
+            [
+                {"book_id": book_id, "chapters": [0]},
+                {"book_id": alias_id, "chapters": [0]},
+            ]
+        )
+        assert merged == [{"book_id": book_id, "chapters": [0]}]
+
+        batch = {
+            "items": [
+                {"book_id": book_id, "name": imported["name"], "chapters": [0]},
+                {"book_id": alias_id, "name": imported["name"], "chapters": [0]},
+            ]
+        }
+        assert library._normalize_batch_items(batch) is True
+        assert [item["book_id"] for item in batch["items"]] == [book_id]
+    finally:
+        client.delete(f"/api/v1/reader/books/{book_id}")
+        client.delete(f"/api/v1/reader/books/{alias_id}")
 
 
 def test_batch_job_synthesizes_multiple_books_with_aggregate_progress(
@@ -215,6 +267,9 @@ def test_batch_job_pools_all_books_into_one_synthesis_call(
     def fake_streaming(groups, voice_arg, on_group=None, progress=None, should_stop=None, **kwargs):
         call = {"groups": [list(group) for group in groups], **kwargs}
         calls.append(call)
+        qc_cb = kwargs.get("on_qc_failure")
+        if callable(qc_cb):
+            qc_cb(2)
         total = sum(len(group) for group in groups)
         if progress is not None:
             progress(total, total)
@@ -260,6 +315,7 @@ def test_batch_job_pools_all_books_into_one_synthesis_call(
         assert resp.status_code == 200, resp.text
         final = _wait_batch(client)
         assert final["status"] == "done", final
+        assert final["qc_failures"] == 2
         assert final["done_books"] == 2
         assert len(calls) == 1, "所有书应合并到同一个合成句池一次处理"
         call = calls[0]

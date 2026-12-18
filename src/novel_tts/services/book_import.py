@@ -17,6 +17,12 @@ _CHAPTER_RE = re.compile(
     r"^(第[" + NUM + r"]{1,12}[章节回话幕]|序章|楔子|引子|前言|序言|后记|尾声|终章|番外|正文)"
     r"([^\n]{0,30})\Z"
 )
+_INDENT_RE = re.compile(
+    r"^[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
+)
+#: 缩进结构里顶格标题行的长度上限；更长的顶格行是漏了缩进的正文，
+#: 不能当成章节标题（例如换行/引号排版产生的长句）。
+_MAX_HEADING_CHARS = 60
 _CHAPTER_VERSION_RE = re.compile(r"\r\n|\r|\n")
 
 #: 与 JS String.prototype.trim 对齐的字符集
@@ -43,28 +49,22 @@ def utf16_len(text: str) -> int:
     return len((text or "").encode("utf-16-le", "surrogatepass")) // 2
 
 
-def _imul(a: int, b: int) -> int:
-    return ((a & 0xFFFFFFFF) * (b & 0xFFFFFFFF)) & 0xFFFFFFFF
-
-
-def cyrb53(text: str, seed: int = 0) -> int:
-    h1 = 0xDEADBEEF ^ seed
-    h2 = 0x41C6CE57 ^ seed
-    for unit in utf16_units(text):
-        h1 = _imul(h1 ^ unit, 2654435761)
-        h2 = _imul(h2 ^ unit, 1597334677)
-    h1 = _imul(h1 ^ (h1 >> 16), 2246822507) ^ _imul(h2 ^ (h2 >> 13), 3266489909)
-    h2 = _imul(h2 ^ (h2 >> 16), 2246822507) ^ _imul(h1 ^ (h1 >> 13), 3266489909)
-    return 4294967296 * (2097151 & h2) + (h1 & 0xFFFFFFFF)
+def book_id_from_md5(book_md5: str) -> str:
+    """整书内容 md5 → book_id（与阅读器 / 消费者使用同一公式）。"""
+    return "bk_" + str(book_md5 or "").strip().lower()
 
 
 def book_id_for(name: str, chapters: list[dict]) -> str:
-    """与阅读器 bookIdFor 一致：``bk_`` + cyrb53(书名|章数|字数|首章标题)。"""
-    chapters = list(chapters or [])
-    total_chars = sum(utf16_len(ch.get("text") or "") for ch in chapters)
-    first = (chapters[0].get("title") or "") if chapters else ""
-    seed = 0x9E3779B9
-    return "bk_" + format(cyrb53(f"{name}|{len(chapters)}|{total_chars}|{first}", seed), "x")
+    """与阅读器 bookIdFor 一致：``bk_`` + 整书内容 md5（即 book_md5）。
+
+    ``name`` 不再参与计算，保留参数只为兼容旧调用；书名改名不会改变 book_id。
+    """
+    chapter_texts: list[str] = []
+    for chapter in chapters or []:
+        sentences = chapter_sentences(chapter)
+        chapter_texts.append("\n".join(sentences))
+    digest = hashlib.md5("\n\n".join(chapter_texts).encode("utf-8")).hexdigest()
+    return book_id_from_md5(digest)
 
 
 def _score_text(text: str) -> float:
@@ -125,25 +125,115 @@ def parse_book(text: str) -> dict:
     lines = _CHAPTER_VERSION_RE.split(text)
     blocks: list[dict] = []
     cur: dict | None = None
+
+    # 判断是否采用“正文缩进、标题顶格”的结构：
+    # 只有缩进正文占全书字符量足够多时才启用；否则继续按“第x卷 / 第x章”识别，
+    # 避免把顶格排版的普通段落误当成章节标题。
+    indented_lines = 0
+    indented_chars = 0
+    unindented_lines = 0
+    unindented_chars = 0
+    long_unindented = 0
     for raw in lines:
         t = js_trim(raw)
-        if t and utf16_len(t) <= 40:
+        if not t:
+            continue
+        if _INDENT_RE.match(raw):
+            indented_lines += 1
+            indented_chars += utf16_len(t)
+        else:
+            unindented_lines += 1
+            unindented_chars += utf16_len(t)
+            if utf16_len(t) > 60:
+                long_unindented += 1
+    use_indent = indented_lines > 0 and (
+        indented_chars * 2 >= unindented_chars
+        or (long_unindented == 0 and indented_lines * 2 >= unindented_lines)
+    )
+
+    if use_indent:
+        i = 0
+        while i < len(lines):
+            raw = lines[i]
+            t = js_trim(raw)
+            if not t:
+                if cur is not None:
+                    cur["lines"].append(raw)
+                i += 1
+                continue
+            indented = bool(_INDENT_RE.match(raw))
             norm = _JS_SPACE_RE.sub(" ", t)
-            if _VOLUME_RE.match(norm):
-                cur = {"type": "vol", "title": norm, "lines": []}
-                blocks.append(cur)
+            if indented:
+                # 默认的“第x卷 / 第x章”标题即使被缩进也仍按标题识别
+                # （例如“后记”这类标题行偶尔会带缩进）。
+                if utf16_len(t) <= 40 and (
+                    _VOLUME_RE.match(norm) or _CHAPTER_RE.match(norm)
+                ):
+                    kind = "vol" if _VOLUME_RE.match(norm) else "chap"
+                    cur = {"type": kind, "title": norm, "lines": []}
+                    blocks.append(cur)
+                    i += 1
+                    continue
+                if cur is None:
+                    cur = {"type": "chap", "title": "", "lines": []}
+                    blocks.append(cur)
+                cur["lines"].append(raw)
+                i += 1
                 continue
-            if _CHAPTER_RE.match(norm):
-                cur = {"type": "chap", "title": norm, "lines": []}
-                blocks.append(cur)
+            if utf16_len(t) > _MAX_HEADING_CHARS:
+                # 顶格但明显是正文长句（排版漏了缩进）：归入当前章正文。
+                if cur is None:
+                    cur = {"type": "chap", "title": "", "lines": []}
+                    blocks.append(cur)
+                cur["lines"].append(raw)
+                i += 1
                 continue
-        if cur is None:
-            cur = {"type": "chap", "title": "", "lines": []}
-            blocks.append(cur)
-        cur["lines"].append(raw)
+            # 连续顶格的若干行是一组标题：最后一行是章，前面的行是卷；
+            # 只有一行时就是章。标题一律保留原文（第x卷 / 第x章 仍按原规则识别）。
+            end = i
+            while end + 1 < len(lines):
+                nxt = lines[end + 1]
+                if (
+                    not js_trim(nxt)
+                    or _INDENT_RE.match(nxt)
+                    or utf16_len(js_trim(nxt)) > _MAX_HEADING_CHARS
+                ):
+                    break
+                end += 1
+            for j in range(i, end + 1):
+                head = _JS_SPACE_RE.sub(" ", js_trim(lines[j]))
+                if _VOLUME_RE.match(head):
+                    kind = "vol"
+                elif _CHAPTER_RE.match(head):
+                    kind = "chap"
+                elif j < end:
+                    kind = "vol"
+                else:
+                    kind = "chap"
+                cur = {"type": kind, "title": head, "lines": []}
+                blocks.append(cur)
+            i = end + 1
+    else:
+        for raw in lines:
+            t = js_trim(raw)
+            if t and utf16_len(t) <= 40:
+                norm = _JS_SPACE_RE.sub(" ", t)
+                if _VOLUME_RE.match(norm):
+                    cur = {"type": "vol", "title": norm, "lines": []}
+                    blocks.append(cur)
+                    continue
+                if _CHAPTER_RE.match(norm):
+                    cur = {"type": "chap", "title": norm, "lines": []}
+                    blocks.append(cur)
+                    continue
+            if cur is None:
+                cur = {"type": "chap", "title": "", "lines": []}
+                blocks.append(cur)
+            cur["lines"].append(raw)
 
     chapters: list[dict] = []
     volumes: list[dict] = []
+    drop_empty = use_indent
     for i, block in enumerate(blocks):
         if block["type"] == "vol":
             volume = {"title": block["title"], "from": len(chapters), "count": 0}
@@ -160,10 +250,13 @@ def parse_book(text: str) -> dict:
                 )
                 volume["count"] += 1
         else:
+            body = "\n".join(block["lines"])
+            if drop_empty and not js_trim(body):
+                continue
             chapters.append(
                 {
                     "title": block["title"] or ("正文" if not chapters else "卷首"),
-                    "text": "\n".join(block["lines"]),
+                    "text": body,
                     "vol": len(volumes) - 1 if volumes else -1,
                 }
             )

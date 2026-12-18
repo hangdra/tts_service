@@ -38,7 +38,12 @@ class _RetryEngine(TTSEngine):
 
     def synthesize_batch(self, jobs, speed=1.0, sample_rate=24000, sampling=None):
         self.calls += 1
-        return [_bad() if i == 0 else _good(text) for i, (text, _voice) in enumerate(jobs)]
+        if self.calls == 1:
+            return [
+                _bad() if i == 0 else _good(text)
+                for i, (text, _voice) in enumerate(jobs)
+            ]
+        return [_good(text) for text, _voice in jobs]
 
 
 def test_quality_failure_retries_once_and_recovers() -> None:
@@ -55,8 +60,9 @@ def test_quality_failure_retries_once_and_recovers() -> None:
     )
     assert len(pieces) == 2
     assert stats["quality_retries"] == 1
-    assert engine.calls == 1
-    assert engine.single_calls == 1
+    # 首轮失败先攒着，等这一批所有句子跑完后用一个新的合成批重试
+    assert engine.calls == 2
+    assert engine.single_calls == 0
     assert quality.check_audio(pieces[0], SR, sentences[0]).ok
 
 
@@ -134,6 +140,26 @@ def test_synthesize_groups_reports_progress_per_batch(monkeypatch) -> None:
     assert all(result.audio.size > 0 for result in results)
 
 
+def test_synthesize_groups_reports_qc_failures(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from novel_tts.services.sampling import SamplingParams
+
+    engine = _RetryEngine()
+    monkeypatch.setattr(synth, "_engine_for", lambda voice, name: engine)
+    monkeypatch.setattr(synth, "settings", SimpleNamespace(batch_size=2))
+    counts: list[int] = []
+    results = synth.synthesize_groups(
+        [["失败。", "正常句。"]],
+        _voice(),
+        use_cache=False,
+        sampling=SamplingParams(seed=42),
+        on_qc_failure=lambda count: counts.append(int(count)),
+    )
+    assert len(results) == 1
+    assert counts == [1]
+
+
 def test_background_synth_waits_while_interactive_request_pending() -> None:
     import threading
     import time
@@ -183,6 +209,21 @@ def test_synthesize_groups_streaming_sorts_across_groups(monkeypatch) -> None:
     assert progress == [(2, 3), (3, 3)]
 
 
+def test_synthesize_groups_streaming_sorts_by_length_not_part_kind(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    engine = _BatchSpy()
+    monkeypatch.setattr(synth, "_engine_for", lambda voice, name: engine)
+    monkeypatch.setattr(synth, "settings", SimpleNamespace(batch_size=1))
+    dialogue = "“这是一段比较长的对白内容。”"
+    narration = "短。"
+    outcome = synth.synthesize_groups_streaming([[dialogue], [narration]], _voice())
+    assert outcome["stopped"] is False
+    texts = [text for batch in engine.batches for text in batch]
+    # 纯长度排序：短旁白不能因为“对白优先”而排到长对白后面。
+    assert texts.index(narration) < texts.index(dialogue)
+
+
 def test_synthesize_groups_streaming_reports_unit_progress(monkeypatch) -> None:
     from types import SimpleNamespace
 
@@ -205,6 +246,29 @@ def test_synthesize_groups_streaming_reports_unit_progress(monkeypatch) -> None:
     )
     assert all(audio_ms > 0 and synth_ms >= 0 for _g, _c, audio_ms, synth_ms in units)
     assert {group for batch in batch_groups for group in batch} == {0, 1}
+
+
+def test_synthesize_groups_streaming_reports_part_progress(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    engine = _BatchSpy()
+    monkeypatch.setattr(synth, "_engine_for", lambda voice, name: engine)
+    monkeypatch.setattr(synth, "settings", SimpleNamespace(batch_size=1))
+    sentence = "他说：“你好。”然后走了。"
+    units: list[tuple[int, int, int, int]] = []
+    parts: list[tuple[int, int, int, int]] = []
+    outcome = synth.synthesize_groups_streaming(
+        [[sentence]],
+        _voice(),
+        on_units=units.extend,
+        on_parts=parts.extend,
+    )
+    assert outcome["stopped"] is False
+    assert len(units) == 1
+    # 一句被对白/旁白拆成多个合成片段：片段进度实时上报，字数合计仍是原文句长。
+    assert len(parts) > 1
+    assert sum(chars for _group, chars, _audio, _synth in parts) == len(sentence)
+    assert all(audio_ms > 0 and synth_ms >= 0 for _g, _c, audio_ms, synth_ms in parts)
 
 
 def test_synthesize_groups_streaming_stops_before_first_batch(monkeypatch) -> None:
@@ -289,11 +353,13 @@ class _SeedFlakyEngine(TTSEngine):
 
     def synthesize_batch(self, jobs, speed=1.0, sample_rate=24000, sampling=None):
         self._remember(sampling)
-        return [np.zeros(int(SR * 0.02), dtype=np.float32) for _ in jobs]
+        if sampling is not None and sampling.seed == 42:
+            return [np.zeros(int(SR * 0.02), dtype=np.float32) for _ in jobs]
+        return [_good(text) for text, _voice in jobs]
 
 
 def test_quality_failure_retries_with_new_seed() -> None:
-    """同参重试确定性失败时，换 seed 兜底（“□ 凤歌”seed 42 失败、seed 43 正常）。"""
+    """首轮失败后不再重复同一参数，直接从 seed+1 开始重试。"""
     from novel_tts.services.sampling import SamplingParams
 
     params = SamplingParams(
@@ -318,9 +384,118 @@ def test_quality_failure_retries_with_new_seed() -> None:
     )
     assert len(pieces) == 1
     assert quality.check_audio(pieces[0], SR, text).ok
-    # 首次批合成(42) → 同参重试(42) → 换 seed 兜底(43) 成功
+    # 首次批合成(42) → 直接换 seed+1(43) 成功，不再重复 seed=42
+    assert engine.seeds == [42, 43]
+    assert stats["quality_retries"] == 1
+
+
+class _DeferredRetryEngine(TTSEngine):
+    name = "deferred"
+    version = "1"
+
+    def __init__(
+        self, fail_texts: set[str], fail_seeds: set[int] | None = None
+    ) -> None:
+        self.fail_texts = fail_texts
+        self.fail_seeds = set(fail_seeds or {42})
+        self.batches: list[list[str]] = []
+        self.seeds: list[int | None] = []
+
+    def synthesize(self, text, voice, speed=1.0, sample_rate=24000, sampling=None):
+        return _good(text)
+
+    def synthesize_batch(self, jobs, speed=1.0, sample_rate=24000, sampling=None):
+        self.batches.append([text for text, _voice in jobs])
+        self.seeds.append(getattr(sampling, "seed", None))
+        if sampling is not None and sampling.seed in self.fail_seeds:
+            return [
+                _bad() if text in self.fail_texts else _good(text)
+                for text, _voice in jobs
+            ]
+        return [_good(text) for text, _voice in jobs]
+
+
+def test_failed_pieces_are_retried_together_after_all_normal_batches(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from novel_tts.services.sampling import SamplingParams
+
+    engine = _DeferredRetryEngine({"失败甲。", "失败乙。"})
+    monkeypatch.setattr(synth, "settings", SimpleNamespace(batch_size=2))
+    stats: dict[str, int] = {}
+    pieces = synth._synth_pieces(
+        ["失败甲。", "正常甲。", "失败乙。", "正常乙。"],
+        engine,
+        _voice(),
+        1.0,
+        SR,
+        sampling=SamplingParams(seed=42),
+        stats=stats,
+    )
+    assert len(pieces) == 4
+    assert all(
+        quality.check_audio(piece, SR, text).ok
+        for piece, text in zip(pieces, ["失败甲。", "正常甲。", "失败乙。", "正常乙。"])
+    )
+    # 两个失败分别来自不同的首批批；先把正常批全部跑完，再合在一起重试
+    assert engine.batches[:2] == [
+        ["失败甲。", "正常甲。"],
+        ["失败乙。", "正常乙。"],
+    ]
+    assert engine.batches[2] == ["失败甲。", "失败乙。"]
     assert engine.seeds == [42, 42, 43]
     assert stats["quality_retries"] == 2
+
+
+def test_streaming_retries_failed_parts_after_normal_pass(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from novel_tts.services.sampling import SamplingParams
+
+    engine = _DeferredRetryEngine({"失败甲。", "失败乙。"})
+    monkeypatch.setattr(synth, "_engine_for", lambda voice, name: engine)
+    monkeypatch.setattr(synth, "settings", SimpleNamespace(batch_size=2))
+    got: dict[int, object] = {}
+    outcome = synth.synthesize_groups_streaming(
+        [["失败甲。", "正常甲。"], ["失败乙。", "正常乙。"]],
+        _voice(),
+        sampling=SamplingParams(seed=42),
+        on_group=lambda index, result: got.__setitem__(index, result),
+    )
+    assert outcome["stopped"] is False
+    assert sorted(got) == [0, 1]
+    # 两个失败来自不同的首轮批，等正常批全部跑完后合在一起重试
+    assert engine.batches[:2] == [
+        ["失败甲。", "正常甲。"],
+        ["失败乙。", "正常乙。"],
+    ]
+    assert engine.batches[2] == ["失败甲。", "失败乙。"]
+    assert engine.seeds == [42, 42, 43]
+    # 失败片段没解决前其所在块不能产出；最终两个块都应有完整音频
+    assert all(result.audio.size > 0 for result in got.values())
+
+
+def test_streaming_reports_qc_failures_including_retry_failures(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from novel_tts.services.sampling import SamplingParams
+
+    engine = _DeferredRetryEngine({"失败甲。"}, fail_seeds={42, 43})
+    monkeypatch.setattr(synth, "_engine_for", lambda voice, name: engine)
+    monkeypatch.setattr(synth, "settings", SimpleNamespace(batch_size=1))
+    counts: list[int] = []
+    outcome = synth.synthesize_groups_streaming(
+        [["失败甲。"]],
+        _voice(),
+        sampling=SamplingParams(seed=42),
+        on_qc_failure=lambda count: counts.append(int(count)),
+    )
+    assert outcome["stopped"] is False
+    # 首轮 seed 42 失败一次，seed 43 重试又失败一次，seed 44 成功
+    assert counts == [1, 1]
+    assert engine.seeds == [42, 43, 44]
 
 
 def test_long_slow_speech_is_detected_but_short_and_long_pause_texts_are_not() -> None:
@@ -355,28 +530,50 @@ def test_long_slow_speech_is_detected_but_short_and_long_pause_texts_are_not() -
     )
 
 
-class _FastAfterRetryEngine(TTSEngine):
-    name = "slow-then-fast"
+class _SlowThenFastBatchEngine(TTSEngine):
+    name = "slow-then-fast-batch"
     version = "1"
 
-    def __init__(self) -> None:
+    def __init__(self, slow_text: str) -> None:
+        self.slow_text = slow_text
+        self.slow_served = False
+        self.batches: list[list[str]] = []
         self.seeds: list[int | None] = []
+        self.single_calls = 0
 
     def synthesize(self, text, voice, speed=1.0, sample_rate=24000, sampling=None):
-        self.seeds.append(getattr(sampling, "seed", None))
+        self.single_calls += 1
         return np.ones(int(sample_rate * 0.2), dtype=np.float32)
 
+    def synthesize_batch(self, jobs, speed=1.0, sample_rate=24000, sampling=None):
+        self.batches.append([text for text, _voice in jobs])
+        self.seeds.append(getattr(sampling, "seed", None))
+        out: list[np.ndarray] = []
+        for text, _voice in jobs:
+            if text == self.slow_text and not self.slow_served:
+                self.slow_served = True
+                out.append(np.zeros(sample_rate, dtype=np.float32))
+            else:
+                out.append(np.ones(int(sample_rate * 0.2), dtype=np.float32))
+        return out
 
-def test_soft_slow_retry_tries_same_seed_then_next_seed(monkeypatch) -> None:
+
+def test_slow_piece_is_deferred_and_retried_from_next_seed(monkeypatch) -> None:
+    from types import SimpleNamespace
+
     from novel_tts.services.sampling import SamplingParams
 
-    slow_audio = np.zeros(SR, dtype=np.float32)
-    fast_audio = np.ones(int(SR * 0.2), dtype=np.float32)
-
-    def fake_rate(data, sample_rate, text):
-        return 0.5 if float(np.asarray(data).reshape(-1)[0]) == 0.0 else 0.3
-
-    monkeypatch.setattr(quality, "speech_rate_sec_per_char", fake_rate)
+    slow_text = "长句" * 4
+    normal_text = "正常句" * 6
+    engine = _SlowThenFastBatchEngine(slow_text)
+    monkeypatch.setattr(synth, "settings", SimpleNamespace(batch_size=1))
+    monkeypatch.setattr(
+        quality,
+        "speech_rate_sec_per_char",
+        lambda data, sample_rate, text: (
+            0.5 if float(np.asarray(data).reshape(-1)[0]) == 0.0 else 0.3
+        ),
+    )
     monkeypatch.setattr(quality, "slow_sec_per_char", lambda: 0.4)
     monkeypatch.setattr(quality, "slow_retries", lambda: 2)
     monkeypatch.setattr(
@@ -384,34 +581,23 @@ def test_soft_slow_retry_tries_same_seed_then_next_seed(monkeypatch) -> None:
         "check_audio",
         lambda data, sample_rate, text: quality.QualityReport(ok=True),
     )
-    params = SamplingParams(seed=42)
-
-    engine = _FastAfterRetryEngine()
-    piece, retries = synth._soft_slow_retry(
-        slow_audio,
-        "长句" * 20,
-        _voice(),
+    counts: list[int] = []
+    stats: dict[str, int] = {}
+    pieces = synth._synth_pieces(
+        [slow_text, normal_text],
         engine,
+        _voice(),
         1.0,
         SR,
-        params,
-        retry_same_seed=True,
+        sampling=SamplingParams(seed=42),
+        stats=stats,
+        on_qc_failure=lambda count: counts.append(int(count)),
     )
-    assert np.array_equal(piece, fast_audio)
-    assert retries == 1
-    assert engine.seeds == [42]
-
-    engine = _FastAfterRetryEngine()
-    piece, retries = synth._soft_slow_retry(
-        slow_audio,
-        "长句" * 20,
-        _voice(),
-        engine,
-        1.0,
-        SR,
-        params,
-        retry_same_seed=False,
-    )
-    assert np.array_equal(piece, fast_audio)
-    assert retries == 1
-    assert engine.seeds == [43]
+    assert len(pieces) == 2
+    # 慢句在正常句的首轮批之后才重试，且直接从 seed+1 开始
+    assert engine.batches == [[slow_text], [normal_text], [slow_text]]
+    assert engine.seeds == [42, 42, 43]
+    assert engine.single_calls == 0
+    assert np.array_equal(pieces[0], np.ones(int(SR * 0.2), dtype=np.float32))
+    assert counts == [1]
+    assert stats["quality_retries"] == 1

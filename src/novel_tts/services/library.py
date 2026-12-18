@@ -287,6 +287,84 @@ def _write_book(book_id: str, meta: dict) -> None:
         _save_index()
 
 
+def _book_dir_key(book_id: str) -> str:
+    """同一本实体书的所有别名 book_id 共享同一个目录键。"""
+    directory = locate(book_id)
+    if directory is None:
+        return f"id:{book_id}"
+    try:
+        return str(directory.resolve())
+    except OSError:
+        return str(directory)
+
+
+def _preferred_book_id(book_ids: list[str]) -> str:
+    """从同一本实体书的多个别名里挑一个稳定对外的 book_id。
+
+    优先用 book.json 里最早登记的 ``id``，这样页面和批量任务不会因为阅读器
+    又登记了一个新的规范 ID 就在旧 ID / 新 ID 之间来回跳。
+    """
+    ids = [str(book_id) for book_id in book_ids if str(book_id)]
+    if not ids:
+        return ""
+    meta = _read_book(ids[0]) or {}
+    primary = str(meta.get("id") or "")
+    if primary in ids:
+        return primary
+    entries = _load_index().get("books") or {}
+    return max(
+        ids,
+        key=lambda book_id: (
+            str((entries.get(book_id) or {}).get("updated_at") or ""),
+            book_id,
+        ),
+    )
+
+
+def _canonical_book_id(book_id: str) -> str:
+    """把历史别名 / 阅读器新算出的 ID 归一到同一本实体书的主 book_id。"""
+    book_id = validate_id(book_id)
+    if locate(book_id) is None:
+        return book_id
+    key = _book_dir_key(book_id)
+    ids = [
+        candidate
+        for candidate in (_load_index().get("books") or {})
+        if _book_dir_key(candidate) == key
+    ]
+    return _preferred_book_id(ids) or book_id
+
+
+def _md5_book_id(meta: dict) -> str:
+    value = str((meta or {}).get("md5") or "").strip().lower()
+    return book_import.book_id_from_md5(value) if value else ""
+
+
+def _promote_md5_book_id(book_id: str, meta: dict) -> bool:
+    """如果该书的整书 md5 别名已经登记，就把主 id 切到 ``bk_<md5>``。
+
+    不主动创建别名，避免把调用方显式指定的 book_id 改掉；客户端按新算法
+    登记时会创建 ``bk_<md5>`` 别名，这里负责把主记录切过去。
+    """
+    target = _md5_book_id(meta)
+    if not target or target == str(meta.get("id") or ""):
+        return False
+    directory = locate(book_id)
+    if directory is None:
+        return False
+    entry = (_load_index().get("books") or {}).get(target)
+    if not entry:
+        return False
+    try:
+        same = Path(str(entry.get("dir") or "")).resolve() == directory.resolve()
+    except OSError:
+        same = False
+    if not same:
+        return False
+    meta["id"] = target
+    return True
+
+
 # --------------------------------------------------------------------------- #
 # 内容指纹：电子书 / 章节 / 句子三级 md5（消费端按 md5 关联语料，见 identity.py）
 # --------------------------------------------------------------------------- #
@@ -354,6 +432,65 @@ def _apply_identity(meta: dict, source_path: Path | None = None) -> bool:
     return changed
 
 
+def _resync_chapters_from_source(
+    book_id: str, meta: dict, source_path: Path
+) -> bool:
+    """按当前 book_import 规则从源 TXT 重建章节（解析规则升级后的自愈）。
+
+    章节句子变了就清掉该章旧音频，章节被合并/删除的旧序号也一并清理；
+    只有标题变化时不删音频（章节 md5 只看句子）。
+    """
+    try:
+        raw = source_path.read_bytes()
+    except OSError:
+        return False
+    try:
+        parsed = book_import.parse_book(decode_text_bytes(raw))
+        chapters = book_import.chapters_for_register(parsed)
+    except Exception:
+        return False
+    if not chapters:
+        return False
+
+    old = meta.get("chapters") if isinstance(meta.get("chapters"), dict) else {}
+    rebuilt: dict[str, dict] = {}
+    stale: list[int] = []
+    for item in chapters:
+        try:
+            index = int(item["index"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        key = str(index)
+        sentences = [
+            str(sentence or "").strip()
+            for sentence in (item.get("sentences") or [])
+        ]
+        sentences = [sentence for sentence in sentences if sentence]
+        new_hash = _hash_sentences(sentences)
+        old_item = old.get(key) if isinstance(old.get(key), dict) else None
+        if old_item is not None and old_item.get("hash") != new_hash:
+            stale.append(index)
+        rebuilt[key] = {
+            "index": index,
+            "title": str(item.get("title") or ""),
+            "sentences": sentences,
+            "chars": sum(len(sentence) for sentence in sentences),
+            "hash": new_hash,
+        }
+    if not rebuilt:
+        return False
+    for key in old.keys() - rebuilt.keys():
+        try:
+            stale.append(int(key))
+        except (TypeError, ValueError):
+            continue
+    for index in stale:
+        _purge_chapter_files(book_id, index)
+    meta["chapters"] = rebuilt
+    meta["total"] = len(rebuilt)
+    return True
+
+
 def _ensure_identity(book_id: str, meta: dict | None = None) -> dict:
     """旧数据第一次被读时补算 md5（只写一次 book.json）。"""
     meta = meta if meta is not None else _read_book(book_id)
@@ -368,10 +505,32 @@ def _ensure_identity(book_id: str, meta: dict | None = None) -> dict:
     source = meta.get("source") or {}
     raw_path = str(source.get("path") or "")
     source_path = Path(raw_path) if raw_path and Path(raw_path).is_file() else None
+    # 解析规则升级后，旧 book.json 里存的仍是旧分章结果；有源文件时按当前规则
+    # 重新解析，章节数、标题、句子和 md5 才能与阅读器同步（页面也才会显示正确章节）。
+    if (
+        source_path is not None
+        and int(meta.get("md5_version") or 0) != identity.MD5_VERSION
+        and _resync_chapters_from_source(book_id, meta, source_path)
+    ):
+        _apply_identity(meta, source_path)
+        _promote_md5_book_id(book_id, meta)
+        try:
+            _write_book(book_id, meta)
+        except OSError:
+            pass
+        return meta
     need_source = source_path is not None and not (meta.get("file_md5") and meta.get("text_md5"))
     if complete and not need_source:
+        if _promote_md5_book_id(book_id, meta):
+            try:
+                _write_book(book_id, meta)
+            except OSError:
+                pass
         return meta
-    if _apply_identity(meta, source_path):
+    changed = _apply_identity(meta, source_path)
+    if _promote_md5_book_id(book_id, meta):
+        changed = True
+    if changed:
         try:
             _write_book(book_id, meta)
         except OSError:
@@ -1044,6 +1203,35 @@ def generation_busy() -> bool:
     return _GEN_LOCK.locked()
 
 
+def _predict_remaining(container: dict, chars: int) -> dict | None:
+    """用音色校准系数预估 `chars` 对应音频时长/时间；信息不足时返回 None。
+
+    `container` 可以是任务 job 或批量 batch，只要带 voice_id/engine/speed/profile。
+    """
+    if chars <= 0:
+        return {"estimated_ms": 0, "estimated_audio_ms": 0}
+    voice_id = str(container.get("voice_id") or "").strip()
+    if not voice_id:
+        return None
+    try:
+        profile_id = str(container.get("profile") or "").strip()
+        fmt = str(container.get("format") or "").strip() or None
+        try:
+            bitrate = int(container.get("bitrate") or 0)
+        except (TypeError, ValueError):
+            bitrate = 0
+        profile = audio.resolve_profile(fmt, bitrate, profile_id or None)
+        return estimate_service.predict(
+            voice_id,
+            str(container.get("engine") or ""),
+            float(container.get("speed") or 1.0),
+            profile,
+            float(chars),
+        )
+    except Exception:  # noqa: BLE001 预估失败不阻断状态接口
+        return None
+
+
 def _public_job(job: dict) -> dict:
     out = {k: v for k, v in job.items() if k not in {"stop_event", "stop_requested", "started_at_ts"}}
     running = job.get("status") == "running"
@@ -1067,13 +1255,26 @@ def _public_job(job: dict) -> dict:
     else:
         out["task_sentences_total"] = None
         out["task_sentences_done"] = None
-    out["intermediate_chunks"] = max(0, synth_done - int(out.get("done") or 0))
-    out["intermediate_sentences"] = max(
-        0, int(out.get("task_sentences_done") or 0) - int(out.get("saved_sentences") or 0)
-    )
-    out["intermediate_chars"] = max(
-        0, out["task_chars_done"] - int(out.get("saved_chars") or 0)
-    )
+    if "partial_chunks" in out:
+        # 磁盘/内存里已有 .part 中间文件、尚未合并落盘的块数（含只合成了
+        # 部分片段或部分句子的块，不要求整块凑齐）。
+        out["intermediate_chunks"] = max(0, int(out.get("partial_chunks") or 0))
+    else:
+        # 兼容旧任务文件：只能退化成“已组装但未写最终文件”的块数
+        out["intermediate_chunks"] = max(0, synth_done - int(out.get("done") or 0))
+    partial_tracking = bool(out.get("partial_parts_seen"))
+    if partial_tracking and "partial_sentences" in out:
+        out["intermediate_sentences"] = max(0, int(out.get("partial_sentences") or 0))
+    else:
+        out["intermediate_sentences"] = max(
+            0, int(out.get("task_sentences_done") or 0) - int(out.get("saved_sentences") or 0)
+        )
+    if partial_tracking and "partial_chars" in out:
+        out["intermediate_chars"] = max(0, int(out.get("partial_chars") or 0))
+    else:
+        out["intermediate_chars"] = max(
+            0, out["task_chars_done"] - int(out.get("saved_chars") or 0)
+        )
     rtf_audio_ms = int(out.get("rtf_audio_ms") or 0)
     out["rtf"] = (
         round(int(out.get("rtf_synth_ms") or 0) / rtf_audio_ms, 4)
@@ -1086,15 +1287,31 @@ def _public_job(job: dict) -> dict:
         out["elapsed_sec"] = round(elapsed, 1)
         pending_chars = out["task_chars_total"]
         run_done_chars = out["task_chars_done"]
+        rtf_synth_ms = int(out.get("rtf_synth_ms") or 0)
+        rtf_audio_ms = int(out.get("rtf_audio_ms") or 0)
+        remaining_chars = max(0, pending_chars - run_done_chars)
         eta = None
-        if pending_chars > 0 and run_done_chars > 0:
-            eta = elapsed / run_done_chars * max(0, pending_chars - run_done_chars)
-        if eta is None:
-            batch = out.get("batch") or {}
-            batch_done = int(batch.get("done") or 0)
-            batch_total = int(batch.get("total") or 0)
-            if batch_done > 0 and batch_total > batch_done:
-                eta = elapsed / batch_done * (batch_total - batch_done)
+        # 优先用音色校准/当前任务实测 RTF 推剩余时间，避免刚启动只有一批
+        # 片段时用 elapsed/done_chars 外推失真（例如 46 小时）。
+        pred = _predict_remaining(out, remaining_chars)
+        if pred is not None:
+            if remaining_chars <= 0:
+                eta = 0.0
+            elif rtf_synth_ms > 0 and rtf_audio_ms > 0:
+                eta = pred["estimated_audio_ms"] / 1000.0 * (
+                    rtf_synth_ms / rtf_audio_ms
+                )
+            # 还没有当前任务的实测 RTF 时先不显示外推值（等首批片段出来后再算），
+            # 避免校准口径与实时 RTF 不一致导致启动瞬间显示十几小时。
+        if eta is None and pred is None:
+            if pending_chars > 0 and run_done_chars > 0:
+                eta = elapsed / run_done_chars * remaining_chars
+            if eta is None:
+                batch = out.get("batch") or {}
+                batch_done = int(batch.get("done") or 0)
+                batch_total = int(batch.get("total") or 0)
+                if batch_done > 0 and batch_total > batch_done:
+                    eta = elapsed / batch_done * (batch_total - batch_done)
         out["eta_sec"] = round(eta, 1) if eta is not None else None
     return out
 
@@ -1395,6 +1612,11 @@ def _prepare_book_job(
         for chapter, chunk in tasks
         if (part := partials.part_path(partial_dir_for_job, chapter, chunk)).exists()
     ]
+    partial_keys = {
+        (chapter, chunk)
+        for chapter, chunk in tasks
+        if partials.part_path(partial_dir_for_job, chapter, chunk).exists()
+    }
     job_sampling = SamplingParams.defaults()
     job_auto_markup = True
     job_sample_rate = int(settings.sample_rate)
@@ -1475,8 +1697,13 @@ def _prepare_book_job(
         "saved_chars": 0,
         "saved_sentences": 0,
         "synth_done": 0,
+        "partial_chunks": len(partial_keys),
+        "partial_chars": 0,
+        "partial_sentences": 0,
+        "partial_parts_seen": False,
         "synth_batches_done": 0,
         "synth_batches_total": 0,
+        "qc_failures": 0,
         "rtf_synth_ms": 0,
         "rtf_audio_ms": 0,
         "skipped": skipped,
@@ -1517,6 +1744,8 @@ def _prepare_book_job(
         "chunk_sentences": chunk_sentences,
         "job": job,
         "partial_dir": _variant_dir(book_id, variant) / "partial",
+        "partial_chunks": set(partial_keys),
+        "partial_stats": {},
         "ready_chapters": set(),
         "task_total": len(tasks),
     }
@@ -1669,6 +1898,7 @@ _BATCH_SAVED_KEYS = (
     "items",
     "synth_batches_done",
     "synth_batches_total",
+    "qc_failures",
     "current_book_id",
     "message",
     "created_at",
@@ -1695,6 +1925,117 @@ def _save_batch(batch: dict) -> None:
         pass
 
 
+def _merge_chapter_indices(left: list, right: list) -> list[int]:
+    out: list[int] = []
+    seen: set[int] = set()
+    for raw in list(left or []) + list(right or []):
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+    return out
+
+
+def _merge_batch_requests(books: list) -> list[dict]:
+    """把批量请求里的同一本实体书（不同别名 book_id）合并成一条。
+
+    阅读器用新的规范 book_id 登记后，书库里会同时存在旧 ID 和别名 ID；它们
+    指向同一个语料目录，不能当成两本书重复合成。章节取并集，任一方传空
+    （表示全选）则合并结果也是全选。
+    """
+    merged: dict[str, dict] = {}
+    order: list[str] = []
+    for raw in books:
+        if isinstance(raw, dict):
+            raw_book_id = raw.get("book_id")
+            chapters_raw = raw.get("chapters")
+        else:
+            raw_book_id = raw
+            chapters_raw = None
+        book_id = validate_id(str(raw_book_id or ""))
+        if chapters_raw is not None and not isinstance(chapters_raw, (list, tuple)):
+            raise ValueError("chapters 必须是整数列表")
+        chapter_list: list[int] = []
+        if chapters_raw:
+            try:
+                chapter_list = [int(value) for value in chapters_raw]
+            except (TypeError, ValueError) as exc:
+                raise ValueError("chapters 必须是整数列表") from exc
+        canonical = _canonical_book_id(book_id)
+        target = merged.get(canonical)
+        if target is None:
+            merged[canonical] = {
+                "book_id": canonical,
+                "chapters": list(dict.fromkeys(chapter_list)) if chapter_list else None,
+            }
+            order.append(canonical)
+            continue
+        if target["chapters"] is None or not chapter_list:
+            target["chapters"] = None
+        else:
+            target["chapters"] = list(
+                dict.fromkeys(target["chapters"] + chapter_list)
+            )
+    return [merged[book_id] for book_id in order]
+
+
+def _normalize_batch_items(batch: dict) -> bool:
+    """历史 batch_job.json 里同一实体书可能存了两条不同别名，合并成一条。"""
+    raw_items = batch.get("items")
+    if not isinstance(raw_items, list):
+        return False
+    merged: dict[str, dict] = {}
+    order: list[str] = []
+    changed = False
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            changed = True
+            continue
+        old_id = str(raw.get("book_id") or "")
+        if not old_id:
+            changed = True
+            continue
+        try:
+            canonical = _canonical_book_id(old_id)
+        except (OSError, ValueError):
+            canonical = old_id
+        item = raw
+        if canonical != old_id:
+            item = dict(raw)
+            item["book_id"] = canonical
+            changed = True
+        if canonical not in merged:
+            merged[canonical] = item
+            order.append(canonical)
+            continue
+        changed = True
+        target = merged[canonical]
+        left = target.get("chapters") if isinstance(target.get("chapters"), list) else []
+        right = item.get("chapters") if isinstance(item.get("chapters"), list) else []
+        merged_chapters = _merge_chapter_indices(left, right)
+        if merged_chapters != left:
+            target = dict(target)
+            target["chapters"] = merged_chapters
+            merged[canonical] = target
+    current = str(batch.get("current_book_id") or "")
+    if current:
+        try:
+            canonical = _canonical_book_id(current)
+        except (OSError, ValueError):
+            canonical = current
+        if canonical != current:
+            batch["current_book_id"] = canonical
+            changed = True
+    if changed or len(order) != len(raw_items):
+        batch["items"] = [merged[book_id] for book_id in order]
+        return True
+    return False
+
+
 def _read_batch_file() -> dict | None:
     fp = _batch_file()
     if not fp.exists():
@@ -1715,6 +2056,9 @@ def _read_batch_file() -> dict | None:
             if isinstance(item, dict) and item.get("status") == "running":
                 item["status"] = "interrupted"
         data["updated_at"] = now_iso()
+    if _normalize_batch_items(data):
+        data["updated_at"] = now_iso()
+        _save_batch(data)
     return data
 
 
@@ -1972,15 +2316,23 @@ def _public_batch(batch: dict, already_running: bool = False) -> dict:
             elapsed = max(0.0, time.time() - float(started_ts))
         eta = None
         if status == "running" and elapsed is not None:
-            if task_chars_total > 0 and task_chars_done > 0:
-                eta = elapsed / task_chars_done * max(
-                    0, task_chars_total - task_chars_done
-                )
-            elif isinstance(live_batch, dict):
-                batch_done = int(live_batch.get("done") or 0)
-                batch_total = int(live_batch.get("total") or 0)
-                if batch_done > 0 and batch_total > batch_done:
-                    eta = elapsed / batch_done * (batch_total - batch_done)
+            remaining_chars = max(0, task_chars_total - task_chars_done)
+            pred = _predict_remaining(batch, remaining_chars)
+            if pred is not None:
+                if remaining_chars <= 0:
+                    eta = 0.0
+                elif rtf_synth_ms > 0 and rtf_audio_ms > 0:
+                    eta = pred["estimated_audio_ms"] / 1000.0 * (
+                        rtf_synth_ms / rtf_audio_ms
+                    )
+            if eta is None and pred is None:
+                if task_chars_total > 0 and task_chars_done > 0:
+                    eta = elapsed / task_chars_done * remaining_chars
+                elif isinstance(live_batch, dict):
+                    batch_done = int(live_batch.get("done") or 0)
+                    batch_total = int(live_batch.get("total") or 0)
+                    if batch_done > 0 and batch_total > batch_done:
+                        eta = elapsed / batch_done * (batch_total - batch_done)
         percent = (
             task_chars_done / task_chars_total * 100
             if task_chars_total > 0
@@ -2033,6 +2385,7 @@ def _public_batch(batch: dict, already_running: bool = False) -> dict:
             ),
             "synth_batches_done": synth_batches_done,
             "synth_batches_total": synth_batches_total,
+            "qc_failures": int(batch.get("qc_failures") or 0),
             "intermediate_chars": intermediate_chars,
             "intermediate_sentences": intermediate_sentences,
             "intermediate_chunks": intermediate_chunks,
@@ -2317,18 +2670,9 @@ def start_batch_job(
                 f"另一个预生成任务正在运行（{other_id}），先停止它再开始"
             )
         planned: list[dict] = []
-        seen: set[str] = set()
-        for raw in books:
-            if isinstance(raw, dict):
-                raw_book_id = raw.get("book_id")
-                chapters_raw = raw.get("chapters")
-            else:
-                raw_book_id = raw
-                chapters_raw = None
-            book_id = validate_id(str(raw_book_id or ""))
-            if book_id in seen:
-                raise ValueError(f"同一本电子书不能重复选择: {book_id}")
-            seen.add(book_id)
+        for request in _merge_batch_requests(books):
+            book_id = request["book_id"]
+            chapters_raw = request["chapters"]
             planned.append(
                 _batch_plan_item(book_id, chapters_raw, variant, bool(overwrite))
             )
@@ -2375,6 +2719,7 @@ def start_batch_job(
                 "items": items,
                 "synth_batches_done": 0,
                 "synth_batches_total": 0,
+                "qc_failures": 0,
                 "current_book_id": "",
                 "message": "",
                 "created_at": now_iso(),
@@ -2518,6 +2863,25 @@ def _run_contexts(
     use_stream = not settings.reader_use_cache
     group_target = _reader_group_sentences()
     window_chars = _reader_window_chars()
+
+    def _record_qc_failure(delta: int) -> None:
+        count = int(delta or 0)
+        if count <= 0:
+            return
+        if batch is None:
+            if len(contexts) != 1:
+                return
+            with _JOBS_LOCK:
+                job = contexts[0]["job"]
+                job["qc_failures"] = int(job.get("qc_failures") or 0) + count
+                job["updated_at"] = now_iso()
+            return
+        with _BATCH_LOCK:
+            if batch.get("status") != "running":
+                return
+            batch["qc_failures"] = int(batch.get("qc_failures") or 0) + count
+            batch["updated_at"] = now_iso()
+
     for ctx in contexts:
         ctx.setdefault("ready_chapters", set())
         if "meta_view" not in ctx:
@@ -2544,6 +2908,9 @@ def _run_contexts(
             job.get("pending_sentences") or job.get("saved_sentences") or 0
         )
         job["synth_done"] = int(job.get("total") or job.get("synth_done") or 0)
+        job["partial_chunks"] = 0
+        job["partial_chars"] = 0
+        job["partial_sentences"] = 0
         job["status"] = "done"
         job["message"] = "已全部生成"
         job["current"] = None
@@ -2634,6 +3001,24 @@ def _run_contexts(
                         meta_chapter,
                     )
                     with _JOBS_LOCK:
+                        partial_set = ctx.get("partial_chunks")
+                        partial_stats = ctx.get("partial_stats")
+                        if isinstance(partial_stats, dict):
+                            removed = partial_stats.pop((chapter, chunk), None)
+                            if isinstance(removed, dict):
+                                job["partial_chars"] = max(
+                                    0,
+                                    int(job.get("partial_chars") or 0)
+                                    - int(removed.get("chars") or 0),
+                                )
+                                job["partial_sentences"] = max(
+                                    0,
+                                    int(job.get("partial_sentences") or 0)
+                                    - int(removed.get("sentences") or 0),
+                                )
+                        if isinstance(partial_set, set):
+                            partial_set.discard((chapter, chunk))
+                            job["partial_chunks"] = len(partial_set)
                         if chapter_row["ready"] and chapter not in ctx["ready_chapters"]:
                             ctx["ready_chapters"].add(chapter)
                             job["done_chapters"] = len(ctx["ready_chapters"])
@@ -2853,12 +3238,14 @@ def _run_contexts(
                             _save_job(ctx["book_id"], ctx["variant"], job)
 
                 def _on_units(events: list[tuple[int, int, int, int]]) -> None:
-                    # 按“原句合成完成”即时累计进度：不再等整块 10 句全部凑齐，
-                    # 所以全局按长度排序时进度、字数、句子数、RTF 也每批都前进。
+                    # 原句（unit）全部片段完成时累计句子数；字数和耗时由更细的
+                    # `_on_parts` 按片段实时累计，避免一句被拆成多段时进度长时间不动。
                     aggregated: dict[int, dict] = {}
+                    unit_updates: list[tuple[dict, tuple[int, int]]] = []
                     for group_index, chars, audio_ms, synth_ms in events:
                         entry = window[group_index]
                         ctx = entry[0]
+                        unit_updates.append((ctx, (entry[1], entry[2])))
                         ctx_id = id(ctx)
                         agg = aggregated.get(ctx_id)
                         if agg is None:
@@ -2877,20 +3264,90 @@ def _run_contexts(
                     if not aggregated:
                         return
                     with _JOBS_LOCK:
+                        for ctx, key in unit_updates:
+                            stats = ctx.setdefault("partial_stats", {}).setdefault(
+                                key, {"chars": 0, "sentences": 0}
+                            )
+                            stats["sentences"] = int(stats.get("sentences") or 0) + 1
+                            job = ctx["job"]
+                            job["partial_sentences"] = int(
+                                job.get("partial_sentences") or 0
+                            ) + 1
                         for agg in aggregated.values():
-                            job = agg["ctx"]["job"]
+                            ctx = agg["ctx"]
+                            job = ctx["job"]
                             job["done_sentences"] = min(
                                 int(job.get("total_sentences") or 0),
                                 int(job.get("done_sentences") or 0) + agg["sentences"],
-                            )
-                            job["done_chars"] = min(
-                                int(job.get("total_chars") or 0),
-                                int(job.get("done_chars") or 0) + agg["chars"],
                             )
                             job["task_sentences_done"] = min(
                                 int(job.get("pending_sentences") or 0),
                                 int(job.get("task_sentences_done") or 0)
                                 + agg["sentences"],
+                            )
+                            # 兼容只调用 on_units 的旧实现/测试；真实合成有 on_parts 时不重复计数。
+                            if not ctx.get("part_progress_seen"):
+                                job["done_chars"] = min(
+                                    int(job.get("total_chars") or 0),
+                                    int(job.get("done_chars") or 0) + agg["chars"],
+                                )
+                                job["task_chars_done"] = min(
+                                    int(job.get("pending_chars") or 0),
+                                    int(job.get("task_chars_done") or 0) + agg["chars"],
+                                )
+                                job["rtf_synth_ms"] = int(job.get("rtf_synth_ms") or 0) + agg[
+                                    "synth_ms"
+                                ]
+                                job["rtf_audio_ms"] = int(job.get("rtf_audio_ms") or 0) + agg[
+                                    "audio_ms"
+                                ]
+                            job["updated_at"] = now_iso()
+
+                def _on_parts(events: list[tuple[int, int, int, int]]) -> None:
+                    # 片段（句内对白/旁白等）完成即累计字数、音频和合成耗时。
+                    # 进度按片段字数前进，和实际合成工作量一致，ETA 不再被
+                    # “整句还没凑齐”拖得严重偏大。
+                    aggregated = {}
+                    partial_updates: list[tuple[dict, tuple[int, int], int]] = []
+                    for group_index, chars, audio_ms, synth_ms in events:
+                        entry = window[group_index]
+                        ctx = entry[0]
+                        partial_updates.append((ctx, (entry[1], entry[2]), int(chars)))
+                        ctx_id = id(ctx)
+                        agg = aggregated.get(ctx_id)
+                        if agg is None:
+                            agg = {
+                                "ctx": ctx,
+                                "chars": 0,
+                                "audio_ms": 0,
+                                "synth_ms": 0,
+                            }
+                            aggregated[ctx_id] = agg
+                        agg["chars"] += int(chars)
+                        agg["audio_ms"] += int(audio_ms)
+                        agg["synth_ms"] += int(synth_ms)
+                    if not aggregated:
+                        return
+                    with _JOBS_LOCK:
+                        for ctx, key, chars in partial_updates:
+                            ctx.setdefault("partial_chunks", set()).add(key)
+                            stats = ctx.setdefault("partial_stats", {}).setdefault(
+                                key, {"chars": 0, "sentences": 0}
+                            )
+                            stats["chars"] = int(stats.get("chars") or 0) + chars
+                            job = ctx["job"]
+                            job["partial_chars"] = int(job.get("partial_chars") or 0) + chars
+                        for agg in aggregated.values():
+                            ctx = agg["ctx"]
+                            ctx["part_progress_seen"] = True
+                            job = ctx["job"]
+                            job["partial_parts_seen"] = True
+                            partial_set = ctx.get("partial_chunks")
+                            if isinstance(partial_set, set):
+                                job["partial_chunks"] = len(partial_set)
+                            job["done_chars"] = min(
+                                int(job.get("total_chars") or 0),
+                                int(job.get("done_chars") or 0) + agg["chars"],
                             )
                             job["task_chars_done"] = min(
                                 int(job.get("pending_chars") or 0),
@@ -2968,7 +3425,9 @@ def _run_contexts(
                     on_group=_on_group,
                     on_batches=_on_batches,
                     on_units=_on_units,
+                    on_parts=_on_parts,
                     on_batch_groups=_on_batch_groups,
+                    on_qc_failure=_record_qc_failure,
                     should_stop=_stop_requested,
                     partial_dir=None,
                     partial_dirs=[entry[0]["partial_dir"] for entry in window],
@@ -3062,6 +3521,7 @@ def _run_contexts(
                 use_cache=settings.reader_use_cache,
                 progress=_batch_progress,
                 context_breaks=context_breaks,
+                on_qc_failure=_record_qc_failure,
             )
             with _JOBS_LOCK:
                 for ctx in batch_contexts:
@@ -3182,20 +3642,27 @@ def _save_chunk(
         sentence_md5 = identity.sentence_md5(raw_text)
         part_infos = list(getattr(seg, "parts", []) or [])
         if part_infos:
+            raw_parts = synth_service.raw_part_texts(raw_text, part_infos)
             part_rows = [
                 {
                     "text": str(part.text or ""),
+                    "raw_text": (
+                        raw_parts[idx]
+                        if idx < len(raw_parts)
+                        else str(part.text or "")
+                    ),
                     "start_ms": int(part.start_ms),
                     "duration_ms": int(part.duration_ms),
                     "pause_after_ms": int(part.pause_after_ms),
                     "kind": getattr(part, "kind", None),
                 }
-                for part in part_infos
+                for idx, part in enumerate(part_infos)
             ]
         else:
             part_rows = [
                 {
                     "text": str(seg.text or ""),
+                    "raw_text": raw_text,
                     "start_ms": 0,
                     "duration_ms": int(seg.duration_ms),
                     "pause_after_ms": int(seg.pause_after_ms),
@@ -3213,6 +3680,7 @@ def _save_chunk(
                     "part_count": part_count,
                     "text": part["text"],
                     "n_text": part["text"],
+                    "raw_text": part["raw_text"],
                     "sentence_text": raw_text,
                     "md5": sentence_md5,
                     "start_ms": int(seg.start_ms) + part["start_ms"],
@@ -3288,7 +3756,8 @@ def _save_chunk(
 # 对外查询
 # --------------------------------------------------------------------------- #
 def _purge_chapter_files(book_id: str, chapter: int) -> None:
-    """文本变了：删掉该章旧块（含索引）——所有音色版本一起删，避免留下对不上号的孤儿音频。"""
+    """文本变了：删掉该章旧块（含索引）和中间文件——所有音色版本一起删，
+    避免留下对不上号的孤儿音频，或让续跑误用旧章节的片段。"""
     data = _load_voices(book_id)
     directory = locate(book_id)
     chapters_dirs: list[Path] = []
@@ -3309,6 +3778,18 @@ def _purge_chapter_files(book_id: str, chapter: int) -> None:
                 path.unlink()
             except OSError:
                 pass
+    partial_dirs: list[Path] = []
+    if directory is not None:
+        partial_dirs.append(directory / "partial")
+        for variant in (data.get("voices") or {}):
+            partial_dirs.append(directory / "voices" / variant / "partial")
+    for partial_dir in partial_dirs:
+        if partial_dir.is_dir():
+            for path in partial_dir.glob(f"{chapter:06d}-*.part"):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
     for variant in (data.get("voices") or {}):
         with _SUMMARY_LOCK:
             _SUMMARY_CACHE.pop((book_id, variant, chapter), None)
@@ -3355,6 +3836,7 @@ def _find_book_by_chapters(
         meta = _read_book(candidate_id)
         if not meta:
             continue
+        meta = _ensure_identity(candidate_id, meta)
         candidate_name = _norm_book_name(meta.get("name"))
         source = meta.get("source") if isinstance(meta.get("source"), dict) else {}
         same_source = bool(
@@ -3397,6 +3879,24 @@ def _find_book_by_chapters(
             if best is None or rank > best[0]:
                 best = (rank, candidate_id)
     return best[1] if best else None
+
+
+def _find_book_by_content_md5(
+    book_md5: str, exclude_id: str = ""
+) -> str | None:
+    """按整书内容 md5 找已登记的同一本书（用于新客户端以 ``bk_<md5>`` 登记时）。"""
+    wanted = str(book_md5 or "").strip().lower()
+    if not wanted:
+        return None
+    for candidate_id in list((_load_index().get("books") or {})):
+        if candidate_id == exclude_id:
+            continue
+        meta = _read_book(candidate_id)
+        if not meta:
+            continue
+        if str(meta.get("md5") or "").strip().lower() == wanted:
+            return candidate_id
+    return None
 
 
 def register(
@@ -3450,13 +3950,22 @@ def register(
     directory = locate(book_id)
     is_new = directory is None
     if directory is None:
-        matched_id = _find_book_by_chapters(
-            name,
-            cleaned,
-            requested_id=book_id,
-            exclude_id=book_id,
-            source_path=source_path,
-        )
+        matched_id = None
+        md5_token = ""
+        if book_id.startswith("bk_") and len(book_id) == 35:
+            token = book_id[3:].lower()
+            if all(ch in "0123456789abcdef" for ch in token):
+                md5_token = token
+        if md5_token:
+            matched_id = _find_book_by_content_md5(md5_token, exclude_id=book_id)
+        if not matched_id:
+            matched_id = _find_book_by_chapters(
+                name,
+                cleaned,
+                requested_id=book_id,
+                exclude_id=book_id,
+                source_path=source_path,
+            )
         if matched_id:
             # 同一本书换 book_id（常见：阅读器用规范 book_id，服务端曾因冲突加过
             # _<md5> 后缀）时复用原语料目录的别名，不再新建 data/readaloud/<id>。
@@ -3506,6 +4015,7 @@ def register(
     meta["chunk_sentences"] = int(meta.get("chunk_sentences") or _chunk_sentences_default())
     # 三级内容指纹：写进 book.json，消费端按 md5 关联/去重
     _apply_identity(meta, source_path)
+    _promote_md5_book_id(book_id, meta)
     meta["updated_at"] = now_iso()
     _write_book(book_id, meta)
     if is_new:
@@ -3549,7 +4059,10 @@ def _find_book_by_signature(
                 best_key = key
                 best = (candidate_id, meta, matched_by)
             break
-    return best
+    if best is None:
+        return None
+    candidate_id, meta, matched_by = best
+    return _canonical_book_id(candidate_id), meta, matched_by
 
 
 def import_text_book(
@@ -3570,12 +4083,12 @@ def import_text_book(
     if not chapters:
         raise ValueError("没有解析出任何章节")
     book_name = str(name or Path(str(filename or "")).stem or "未命名").strip() or "未命名"
-    book_id = book_import.book_id_for(book_name, parsed.get("chapters") or [])
 
     sentences_by_index = {
         str(item["index"]): {"sentences": item["sentences"]} for item in chapters
     }
     content_md5 = identity.book_md5(sentences_by_index)
+    book_id = book_import.book_id_from_md5(content_md5)
     raw_md5 = hashlib.md5(raw).hexdigest()
     text_md5 = identity.text_md5(decode_text_bytes(raw))
 
@@ -5515,29 +6028,52 @@ def estimate_book(
 
 def list_books() -> list[dict]:
     idx = _load_index()
-    items = []
-    for book_id, entry in idx.get("books", {}).items():
-        meta = _read_book(book_id) or {}
+    books = idx.get("books", {}) or {}
+    # 先让旧 book.json 完成 md5 / 主 book_id 迁移，再按目录挑选对外 ID，
+    # 避免同一次列表请求里还显示迁移前的主 ID。
+    for book_id in list(books):
+        meta = _read_book(book_id)
         if meta:
-            meta = _ensure_identity(book_id, meta)
-        data = _load_voices(book_id)
+            _ensure_identity(book_id, meta)
+    idx = _load_index()
+    books = idx.get("books", {}) or {}
+    groups: dict[str, list[str]] = {}
+    for book_id in books:
+        groups.setdefault(_book_dir_key(book_id), []).append(book_id)
+    canonical_by_id: dict[str, str] = {}
+    for ids in groups.values():
+        canonical = _preferred_book_id(ids)
+        for book_id in ids:
+            canonical_by_id[book_id] = canonical
+    items = []
+    seen_canonical: set[str] = set()
+    for book_id, entry in books.items():
+        canonical = canonical_by_id.get(book_id) or book_id
+        if canonical in seen_canonical:
+            continue
+        seen_canonical.add(canonical)
+        canonical_entry = books.get(canonical) or entry
+        meta = _read_book(canonical) or {}
+        if meta:
+            meta = _ensure_identity(canonical, meta)
+        data = _load_voices(canonical)
         voices = data.get("voices") or {}
         default = str(data.get("default") or "")
         selected = (voices.get(default) or {}) if default else {}
         items.append(
             {
-                "book_id": book_id,
-                "name": meta.get("name") or entry.get("name", ""),
+                "book_id": canonical,
+                "name": meta.get("name") or canonical_entry.get("name", ""),
                 "md5": meta.get("md5", ""),
                 "file_md5": meta.get("file_md5", ""),
                 "text_md5": meta.get("text_md5", ""),
                 "total": int(meta.get("total") or 0),
-                "storage_dir": entry.get("dir", ""),
+                "storage_dir": canonical_entry.get("dir", ""),
                 "voice_id": selected.get("voice_id") or meta.get("voice_id", ""),
                 "voice_name": selected.get("voice_name") or meta.get("voice_name", ""),
                 "variants": len(voices),
                 "variant_id": default,
-                "updated_at": entry.get("updated_at", ""),
+                "updated_at": canonical_entry.get("updated_at", ""),
             }
         )
     # 外部消费端按自己的 book_id 重复登记同一本书时（内容 md5 相同），列表只保留
