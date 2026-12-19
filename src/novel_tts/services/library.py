@@ -5341,6 +5341,81 @@ def export_zip(
     return path, filename
 
 
+def ebook_download(book_id: str) -> dict:
+    """下载服务端登记的电子书正文。
+
+    优先返回源文件原始字节（保留编码与 ``file_md5``）；没有源文件时按
+    ``book.json`` 里的章节 / 句子重建一份可被阅读器重新分章分句的 txt。
+    重建文本使用「标题顶格 + 正文缩进」结构，保证重新解析后的章节 / 句子
+    指纹与原书一致（``book_md5`` / ``chapter_md5`` 可用于对齐朗读语料）。
+    """
+    book_id = validate_id(book_id)
+    if locate(book_id) is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    canonical = _canonical_book_id(book_id)
+    meta = _read_book(canonical)
+    if meta is None:
+        raise FileNotFoundError(f"未登记的书: {book_id}")
+    meta = _ensure_identity(canonical, meta)
+    name = str(meta.get("name") or "").strip() or canonical
+
+    source = meta.get("source") if isinstance(meta.get("source"), dict) else {}
+    source_path = Path(str(source.get("path") or ""))
+    if source_path.name and source_path.is_file():
+        try:
+            raw = source_path.read_bytes()
+        except OSError:
+            raw = b""
+        if raw:
+            return {
+                "book_id": canonical,
+                "name": name,
+                "md5": str(meta.get("md5") or ""),
+                "file_md5": str(meta.get("file_md5") or ""),
+                "text_md5": str(meta.get("text_md5") or ""),
+                "source": "source",
+                "filename": source_path.name,
+                "data": raw,
+            }
+
+    chapters = meta.get("chapters") if isinstance(meta.get("chapters"), dict) else {}
+    rows = []
+    for raw_index, item in chapters.items():
+        if not isinstance(item, dict):
+            continue
+        try:
+            index = int(item.get("index", raw_index))
+        except (TypeError, ValueError):
+            try:
+                index = int(raw_index)
+            except (TypeError, ValueError):
+                index = len(rows)
+        rows.append((index, item))
+    rows.sort(key=lambda pair: pair[0])
+    blocks: list[str] = []
+    for _index, item in rows:
+        title = str(item.get("title") or "").strip() or "正文"
+        lines = [title]
+        for sentence in item.get("sentences") or []:
+            text = str(sentence or "").strip()
+            if text:
+                lines.append("\u3000" + text)
+        blocks.append("\n".join(lines))
+    if not blocks:
+        raise ValueError("这本书没有可下载的正文")
+    text = "\n\n".join(blocks) + "\n"
+    return {
+        "book_id": canonical,
+        "name": name,
+        "md5": str(meta.get("md5") or ""),
+        "file_md5": "",
+        "text_md5": "",
+        "source": "reconstructed",
+        "filename": f"{_safe_name(name, canonical)}.txt",
+        "data": text.encode("utf-8"),
+    }
+
+
 def delete_variant(book_id: str, variant: str) -> None:
     """只删一个音色版本，不动其它版本、不动小说文件。"""
     book_id = validate_id(book_id)

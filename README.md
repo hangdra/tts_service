@@ -232,6 +232,7 @@ python -m novel_tts service install|status|uninstall   # 默认不注册；会�
 | PUT | `/api/v1/reader/books/{book_id}` | 登记书与章节句子（分批、幂等） |
 | POST | `/api/v1/reader/import?filename=...` | 服务端批量合成页：上传 TXT，解析章节并登记成书；与已收录书签名一致时复用原书 |
 | GET | `/api/v1/reader/books/{book_id}/status` | 书/章/块进度 + 任务状态 |
+| GET | `/api/v1/reader/books/{book_id}/ebook` | 下载服务端电子书正文（有源文件给源文件，没有则按章节句子重建 TXT） |
 | GET | `/api/v1/reader/synth-stats?limit=5` | 最近 5 条稳态真实合成：纯合成耗时总和 ÷ 播放时长总和（RTF；不含编码与一次性加载/预热） |
 | GET | `/api/v1/reader/books/{book_id}/estimate` | 本章 / 整书剩余部分的预估耗时与语料体积 |
 | POST | `/api/v1/reader/books/{book_id}/job` · `/job/stop` | 开始/继续生成、停止 |

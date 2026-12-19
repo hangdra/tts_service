@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
@@ -459,6 +460,36 @@ def export_book(
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     return _zip_response(path, filename)
+
+
+@router.get("/books/{book_id}/ebook")
+def download_ebook(book_id: str) -> Response:
+    """下载服务端登记的电子书正文（有源文件给源文件，没有则按章节句子重建）。"""
+    try:
+        payload = library.ebook_download(book_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    filename = str(payload.get("filename") or "ebook.txt")
+    ascii_name = "ebook.txt"
+    suffix = Path(filename).suffix or ".txt"
+    ascii_name = "ebook" + suffix
+    headers = {
+        "content-disposition": (
+            f'attachment; filename="{ascii_name}"; '
+            f"filename*=UTF-8''{quote(filename)}"
+        ),
+        **_NO_STORE,
+        "x-book-id": str(payload.get("book_id") or book_id),
+        "x-book-md5": str(payload.get("md5") or ""),
+        "x-ebook-source": str(payload.get("source") or ""),
+    }
+    return Response(
+        content=bytes(payload.get("data") or b""),
+        media_type="application/octet-stream",
+        headers=headers,
+    )
 
 
 @router.get("/by-md5/{book_md5}")
